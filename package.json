@@ -1,0 +1,29 @@
+{
+  "name": "discord-ai-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "wrangler deploy --dry-run --env=\"\" --outdir dist",
+    "deploy": "wrangler deploy --env=\"\"",
+    "deploy:staging": "wrangler deploy --env staging",
+    "gateway:staging": "node gateway/discord-gateway.mjs",
+    "register": "node scripts/register-commands.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build:staging": "wrangler deploy --dry-run --env staging --outdir dist-staging",
+    "check": "npm run typecheck && npm test && npm run build && npm run build:staging",
+    "models": "node scripts/list-models.mjs",
+    "security:audit": "npm audit",
+    "profile:local": "node scripts/profile-worker.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261202.1",
+    "typescript": "5.9.2",
+    "vitest": "5.1.2",
+    "wrangler": "4.171.0"
+  },
+  "dependencies": {
+    "discord.js": "14.28.1"
+  }
+}

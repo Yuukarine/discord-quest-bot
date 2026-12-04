@@ -1,0 +1,21 @@
+node_modules/
+dist/
+dist-staging/
+.dev.vars
+.wrangler/
+.env
+.env.*
+!.env.example
+.dev.vars.*
+!.dev.vars.example
+coverage/
+*.log
+/references/
+
+# Local coding-assistant configuration is not part of the public source.
+AGENTS.md
+AGENT.md
+.agents/
+.codex/
+.claude/
+skills-lock.json

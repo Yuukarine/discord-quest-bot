@@ -1,0 +1,231 @@
+import { Conversations, handleConversationInteraction } from "./conversations";
+import { getAIPolicy, handleSettingsInteraction } from "./bot-settings";
+import { handleDashboardInteraction } from "./dashboard";
+import { hashGatewayMessageId, validGatewaySecret, verifyGatewayRequest, GATEWAY_SIGNATURE_HEADER, GATEWAY_TIMESTAMP_HEADER } from "./gateway-auth";
+import { createChannelMessage, editWebhookPayload } from "./discord-rest";
+import { handleLLMQueueMessage, type Env, type LLMQueueMessage } from "./llm-queue";
+import { RequestBudget } from "./request-budget";
+import { APIProvider } from "./api-provider";
+import { handlePanelInteraction, panelView } from "./control-panel";
+import { sendChannelPayload } from "./discord-rest";
+import { SafetyGuard } from "./safety";
+import { userTier, type UserTier } from "./permissions";
+import { handleModerationInteraction } from "./discord-admin";
+import { handleAutoModInteraction, openAutoModKeywords } from "./automod";
+
+export type { Env } from "./llm-queue";
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const reply = (content: string) => json({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } });
+const snowflake = (x: unknown): x is string => typeof x === "string" && /^\d{1,20}$/.test(x);
+const LIMITED = "Server đã đạt giới hạn 1.000 request AI hôm nay. Giới hạn đặt lại lúc 00:00 giờ Việt Nam; chủ bot và người quản lí được miễn quota.";
+export function configurationReady(env: Env): boolean {
+  if (env.GATEWAY_SHARED_SECRET !== undefined && !validGatewaySecret(env.GATEWAY_SHARED_SECRET)) return false;
+  try { new APIProvider(env); new SafetyGuard(env); return Boolean(env.LLM_USAGE_DB && env.LLM_QUEUE); }
+  catch { return false; }
+}
+
+export async function verifyDiscordRequest(request: Request, publicKey: string, body: string): Promise<boolean> {
+  const signature = request.headers.get("x-signature-ed25519") ?? "";
+  const timestamp = request.headers.get("x-signature-timestamp") ?? "";
+  if (!/^[0-9a-f]{128}$/i.test(signature) || !/^[0-9a-f]{64}$/i.test(publicKey)
+    || !/^\d+$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false;
+  const bytes = (s: string) => Uint8Array.from(s.match(/../g)!, x => parseInt(x, 16));
+  try {
+    const key = await crypto.subtle.importKey("raw", bytes(publicKey), { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify("Ed25519", key, bytes(signature), new TextEncoder().encode(timestamp + body));
+  } catch { return false; }
+}
+async function boundedBody(request: Request): Promise<string> {
+  const reader = request.body?.getReader(); if (!reader) return "";
+  const decoder = new TextDecoder(); let result = "", size = 0;
+  try { while (true) {
+    const { value, done } = await reader.read(); if (done) break;
+    size += value.byteLength; if (size > 32768) { await reader.cancel(); throw new Error("too large"); }
+    result += decoder.decode(value, { stream: true });
+  } } finally { reader.releaseLock(); }
+  return result + decoder.decode();
+}
+export function createHandler(dependencies: { verify?: typeof verifyDiscordRequest; fetch?: typeof fetch } = {}) {
+  return async (request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> => {
+    const path = new URL(request.url).pathname;
+    if (request.method === "GET" && path === "/health") return json({ status: "ok" });
+    if (request.method === "GET" && path === "/ready") {
+      if (!configurationReady(env)) return json({ status: "not_ready" }, 503);
+      try {
+        await env.LLM_USAGE_DB.prepare("SELECT request_key FROM ai_jobs LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT user_id FROM bot_managers LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT actor_id FROM bot_admin_audit LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT request_count FROM daily_ai_requests LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT id FROM bot_admin_actions LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT id FROM bot_guild_audit LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT nonce FROM bot_panel_confirmations LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT scope_id FROM bot_ai_settings LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT nonce FROM bot_settings_drafts LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT actor_id FROM bot_settings_audit LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT session_key FROM ai_conversations LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT session_key FROM ai_conversation_turns LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT session_key FROM ai_conversation_locks LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT nonce FROM ai_conversation_buttons LIMIT 1").all();
+        await env.LLM_USAGE_DB.prepare("SELECT conversation_epoch, outcome, finished_at FROM ai_jobs LIMIT 1").all();
+        return json({ status: "ready" });
+      } catch { return json({ status: "not_ready" }, 503); }
+    }
+    if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+    if (path !== "/" && path !== "/gateway/messages") return new Response("Not Found", { status: 404 });
+    let body: string;
+    try { body = await boundedBody(request); } catch { return new Response("Payload Too Large", { status: 413 }); }
+    const gateway = path === "/gateway/messages";
+    const authenticated = gateway
+      ? await verifyGatewayRequest(env.GATEWAY_SHARED_SECRET, request.headers.get(GATEWAY_TIMESTAMP_HEADER), request.headers.get(GATEWAY_SIGNATURE_HEADER), body)
+      : await (dependencies.verify ?? verifyDiscordRequest)(request, env.DISCORD_PUBLIC_KEY ?? "", body);
+    if (!authenticated) return new Response("Unauthorized", { status: 401 });
+    let data;
+    try { data = JSON.parse(body); if (!data || typeof data !== "object") throw new Error(); }
+    catch { return new Response("Invalid JSON", { status: 400 }); }
+    if (!gateway && data.type === 1) return json({ type: 1 });
+    if (!gateway) {
+      const command = data.type === 2 ? data.data?.name : undefined;
+      const component = typeof data.data?.custom_id === "string" ? data.data.custom_id : "";
+      const admin = command === "moderate" || command === "automod" || ([3, 5].includes(data.type) && /^(?:moderate|automod):/.test(component));
+      if (admin) {
+        if (!snowflake(data.guild_id) || !snowflake(data.member?.user?.id) || data.user) return reply("Thao tác quản trị server chỉ dùng trong server, không dùng qua DM.");
+        if (data.type === 3 && component === "automod:keywords") {
+          try { return await openAutoModKeywords(data, env); } catch { return reply("Chưa xác minh được quyền mở form AutoMod."); }
+        }
+        if (!snowflake(data.application_id) || typeof data.token !== "string" || !data.token || data.token.length > 512) return new Response("Invalid interaction target", { status: 400 });
+        // ACK first: fresh Discord permission/hierarchy reads must never race the 3s interaction deadline.
+        _ctx.waitUntil((async () => {
+          try {
+            const response = command === "moderate" || component.startsWith("moderate:")
+              ? await handleModerationInteraction(data, env, dependencies.fetch ?? fetch)
+              : await handleAutoModInteraction(data, env, dependencies.fetch ?? fetch);
+            const result = await response.json() as { data: Record<string, unknown> };
+            await editWebhookPayload(data.application_id, data.token, result.data, dependencies.fetch ?? fetch);
+          } catch {
+            // Delivery errors never re-execute admin mutations; user checks current Discord state.
+            console.error(JSON.stringify({ component: "discord-admin", category: "response_delivery_unavailable" }));
+          }
+        })());
+        return json({ type: 5, data: { flags: 64 } });
+      }
+    }
+    const customId = typeof data.data?.custom_id === "string" ? data.data.custom_id : "";
+    const settingsInteraction = !gateway && ((data.type === 2 && ["settings", "ai-control"].includes(data.data?.name))
+      || ([3,5].includes(data.type) && /^(settings|ai-control):/.test(customId)));
+    if (settingsInteraction) return handleSettingsInteraction(data, env);
+    const dashboardInteraction = !gateway && ((data.type === 2 && data.data?.name === "dashboard")
+      || (data.type === 3 && customId.startsWith("dashboard:")));
+    if (dashboardInteraction) return handleDashboardInteraction(data, env);
+    const conversationInteraction = !gateway && [3,5].includes(data.type) && customId.startsWith("chat:");
+    if (!gateway && [3, 5].includes(data.type) && !conversationInteraction) return handlePanelInteraction(data, env);
+    if (!gateway && data.type !== 2 && !conversationInteraction) return json({ error: "Unsupported interaction" }, 400);
+    const guildId = gateway ? data.guildId : data.guild_id;
+    const isDM = guildId === undefined || guildId === null;
+    if (!isDM && !snowflake(guildId)) return new Response("Invalid guild", { status: 400 });
+    const name = gateway || conversationInteraction ? "ask" : data.data?.name;
+    if (!gateway && ((isDM && data.member) || (!isDM && data.user))) return new Response("Invalid interaction context", { status: 400 });
+    const userId = gateway ? data.userId : isDM ? data.user?.id : data.member?.user?.id;
+    if (!snowflake(userId)) return new Response("Invalid member", { status: 400 });
+    if (!gateway && name === "panel") return handlePanelInteraction(data, env);
+    if (!isDM && name === "ping") return reply("Pong!");
+    let tier: UserTier;
+    try { tier = await userTier(env, env.LLM_USAGE_DB, userId); }
+    catch { return gateway ? new Response("Role verification unavailable", { status: 503 }) : reply("Chưa xác minh được quyền bot. Nhờ chủ bot kiểm tra migration."); }
+    if (isDM && tier === "user") return gateway ? new Response("DM forbidden", { status: 403 }) : reply("DM chỉ dành cho chủ bot và người quản lí do chủ bot cấp quyền.");
+    if (name === "ping") return reply("Pong!");
+    let continuationPrompt: string | undefined;
+    if (!gateway && (conversationInteraction || ["memory", "forget"].includes(name))) {
+      try {
+        const result = await handleConversationInteraction(data, env);
+        if ("response" in result) return result.response;
+        continuationPrompt = result.prompt;
+      } catch { return reply("Chưa xử lý được memory. Không tự bỏ qua lỗi database; nhờ chủ bot kiểm tra migration 0009."); }
+    }
+    if (!["ask", "profile", "quota", "status"].includes(name)) return reply("Lệnh này đã ngừng triển khai. Hiện có /ping, /ask, /profile, /quota, /status, /panel, /settings, /memory, /forget, /dashboard, /ai-control, /automod và /moderate; Delta Force đang chờ API.");
+    if (name !== "ask") {
+      if (name === "status" && tier === "user") return reply("/status chỉ dành cho chủ bot và người quản lí bot.");
+      const label = { owner: "Chủ bot", manager: "Người quản lí", user: "Người dùng" }[tier];
+      try {
+        const quota = isDM ? "DM riêng: không tính quota server."
+          : `Server: ${await new RequestBudget(env.LLM_USAGE_DB).usage(guildId)}/1.000 request AI hôm nay (00:00 giờ Việt Nam).`;
+        return reply(`${label}. ${quota} ${tier === "user" ? "Request của bạn tính vào quota server." : "Bạn được miễn quota, không trừ lượt server."}${name === "status" ? ` AI: ${configurationReady(env) ? "đủ cấu hình" : "chưa đủ cấu hình"}; Delta Force: dormant.` : ""}`);
+      } catch { return reply("Chưa đọc được quota server. Thử lại sau nhé."); }
+    }
+    const options = Array.isArray(data.data?.options) ? data.data.options : [];
+    const prompt = continuationPrompt ?? (gateway ? data.prompt : options.find((x: { name?: string }) => x?.name === "prompt")?.value);
+    if (gateway && isDM && /^\/?panel$/i.test(String(prompt).trim())) {
+      if (tier !== "owner") return new Response("Owner only", { status: 403 });
+      if (!snowflake(data.channelId) || !snowflake(data.messageId)) return new Response("Invalid request", { status: 400 });
+      try { await sendChannelPayload(data.channelId, await panelView(env), env.DISCORD_BOT_TOKEN, dependencies.fetch ?? fetch); return new Response(null, { status: 202 }); }
+      catch { return new Response("Panel unavailable", { status: 503 }); }
+    }
+    const channelId = gateway ? data.channelId : data.channel_id;
+    const id = gateway ? data.messageId : data.id;
+    if (!snowflake(id) || typeof prompt !== "string" || !prompt.trim() || prompt.length > 4000
+      || (!isDM && !snowflake(guildId)) || (channelId !== undefined && !snowflake(channelId))
+      || (gateway && !snowflake(channelId)) || (!gateway && (!snowflake(data.application_id)
+        || typeof data.token !== "string" || !data.token || data.token.length > 512))) {
+      return new Response("Invalid request", { status: 400 });
+    }
+    if (!configurationReady(env) || (gateway && !env.DISCORD_BOT_TOKEN)) {
+      return gateway ? new Response("Not ready", { status: 503 }) : reply("Bot chưa cấu hình đủ AI/guard/queue. Nhờ chủ bot kiểm tra /ready.");
+    }
+    if (/^\s*(?:dft|delta force)\b/i.test(prompt)) {
+      const content = "Delta Force đang tạm ngừng triển khai, chờ được cấp API.";
+      if (!gateway) return reply(content);
+      try { await createChannelMessage(channelId, content, env.DISCORD_BOT_TOKEN, dependencies.fetch ?? fetch, id); return new Response(null, { status: 202 }); }
+      catch { return new Response("Retry later", { status: 503 }); }
+    }
+    const scope = isDM ? `dm:${userId}` : guildId;
+    const requestKey = await hashGatewayMessageId(`${scope}:${gateway ? "gateway" : "interaction"}:${id}`);
+    const budget = new RequestBudget(env.LLM_USAGE_DB);
+    try {
+      const policy = await getAIPolicy(env.LLM_USAGE_DB, {guildId, channelId, isDM});
+      if (!policy.allowed) {
+        const content = "AI đang tạm dừng hoặc không được phép dùng trong kênh này. Các lệnh cấu hình/quản trị vẫn hoạt động.";
+        if (!gateway) return reply(content);
+        await createChannelMessage(channelId, content, env.DISCORD_BOT_TOKEN, dependencies.fetch ?? fetch, id);
+        return new Response(null, {status:202});
+      }
+      const conversation = await new Conversations(env.LLM_USAGE_DB).binding({guildId, channelId, isDM, userId}, policy.memoryEnabled);
+      const admission = await budget.admit(requestKey, scope, tier !== "user", new Date(), conversation);
+      if (admission === "busy") {
+        const content = "Phiên này đang có 3 câu hỏi chờ/xử lý. Đợi Yuuka trả lời rồi gửi tiếp nhé; câu hỏi này chưa nhận và không tính quota.";
+        if (!gateway) return reply(content);
+        await createChannelMessage(channelId, content, env.DISCORD_BOT_TOKEN, dependencies.fetch ?? fetch, id);
+        return new Response(null, {status:202});
+      }
+      if (admission === "limited") {
+        if (!gateway) return reply(LIMITED);
+        await createChannelMessage(channelId, LIMITED, env.DISCORD_BOT_TOKEN, dependencies.fetch ?? fetch, id);
+        return new Response(null, { status: 202 });
+      }
+      const row = await budget.get(requestKey);
+      if (row?.status === "queued") {
+        const job: LLMQueueMessage = { requestKey, prompt: prompt.trim(), userId, isDM,
+          ...(guildId ? { guildId } : {}), ...(channelId ? { channelId } : {}),
+          ...(!gateway ? { applicationId: data.application_id, interactionToken: data.token } : {}) };
+        await env.LLM_QUEUE!.send(job);
+      }
+      return gateway ? new Response(null, { status: admission === "duplicate" ? 409 : 202 }) : json({ type: 5 });
+    } catch { return gateway ? new Response("Retry later", { status: 503 }) : reply("Chưa thể nhận yêu cầu lúc này. Thử lại sau nhé."); }
+  };
+}
+const handler = createHandler();
+export default {
+  fetch: handler,
+  queue: handleLLMQueueMessage,
+  scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): void {
+    const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+    ctx.waitUntil(env.LLM_USAGE_DB.batch([
+      env.LLM_USAGE_DB.prepare("DELETE FROM ai_jobs WHERE created_at < ?").bind(cutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM daily_ai_requests WHERE NOT EXISTS (SELECT 1 FROM ai_jobs WHERE ai_jobs.guild_id = daily_ai_requests.guild_id AND ai_jobs.day = daily_ai_requests.day)"),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_admin_actions WHERE expires_at < ?").bind(cutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_panel_confirmations WHERE expires_at < ?").bind(cutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_settings_drafts WHERE expires_at <= ?").bind(Date.now()),
+      env.LLM_USAGE_DB.prepare("DELETE FROM ai_conversation_turns WHERE expires_at <= ?").bind(Date.now()),
+      env.LLM_USAGE_DB.prepare("DELETE FROM ai_conversation_buttons WHERE expires_at <= ?").bind(Date.now()),
+      env.LLM_USAGE_DB.prepare("DELETE FROM ai_conversation_locks WHERE lease_until < ?").bind(Date.now()),
+    ]).then(() => undefined));
+  },
+};

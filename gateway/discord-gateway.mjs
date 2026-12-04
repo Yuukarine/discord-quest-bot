@@ -1,0 +1,203 @@
+import { validGatewaySecret } from "./secret-policy.mjs";
+import { Client, Events, GatewayIntentBits, Options, Partials } from "discord.js";
+import { readFileSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
+import {
+  extractMentionPrompt,
+  shouldIgnoreDiscordMessage,
+  signGatewayRequest,
+} from "./gateway-core.mjs";
+const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const log = (event, details = {}) => console.log(JSON.stringify({ component: "gateway", event, ...details }));
+
+export const loadDevVars = (env, devVarsPath = join(dirname(fileURLToPath(import.meta.url)), "..", ".dev.vars")) => {
+  try {
+    for (const line of readFileSync(devVarsPath, "utf8").split(/\r?\n/)) {
+      const match = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*)\s*$/);
+      if (match && env[match[1]] === undefined) env[match[1]] = match[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+};
+
+export const sendTyping = async (channelId, token, fetcher = fetch) => {
+  try {
+    await fetcher(`https://discord.com/api/v10/channels/${channelId}/typing`, {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
+      headers: { Authorization: `Bot ${token}` },
+    });
+  } catch { /* best effort */ }
+};
+
+export const deliverToWorker = async ({ body, workerUrl, sharedSecret, fetcher = fetch, wait = sleep }) => {
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      const timestamp = String(Math.floor(Date.now() / 1_000));
+      const response = await fetcher(new URL("/gateway/messages", workerUrl), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Gateway-Timestamp": timestamp,
+          "X-Gateway-Signature": signGatewayRequest(sharedSecret, timestamp, body),
+        },
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(15_000),
+      });
+      const category = response.status === 202 ? "success"
+        : response.status === 409 ? "duplicate"
+          : response.status === 401 || response.status === 403 ? "auth_failure"
+            : response.status === 429 || response.status >= 500 ? "retryable_failure"
+              : "request_failure";
+      log("worker_delivery", { status: response.status, category, attempt: attempt + 1 });
+      if (category === "success" || category === "duplicate") return category;
+      if (category !== "retryable_failure" || attempt === RETRY_DELAYS_MS.length) throw new Error(category);
+    } catch (error) {
+      if (attempt === RETRY_DELAYS_MS.length || error?.message === "auth_failure" || error?.message === "request_failure") throw error;
+      if (error?.message !== "retryable_failure") {
+        log("worker_delivery", { category: "network_failure", attempt: attempt + 1 });
+      }
+    }
+    await wait(RETRY_DELAYS_MS[attempt]);
+  }
+  throw new Error("retryable_failure");
+};
+
+export const gatewayClientOptions = () => ({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages],
+  partials: [Partials.Channel],
+  // The Gateway is transport only. Do not keep server history in Node memory.
+  makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0 }),
+  allowedMentions: { parse: [] },
+});
+
+export const startGateway = (env = process.env, {
+  createClient = (options) => new Client(options),
+  deliver = deliverToWorker,
+  typing = sendTyping,
+  processSignals = process,
+} = {}) => {
+  loadDevVars(env);
+  const token = env.DISCORD_BOT_TOKEN;
+  const botUserId = env.DISCORD_BOT_USER_ID;
+  const workerUrl = env.STAGING_WORKER_URL;
+  const sharedSecret = env.GATEWAY_SHARED_SECRET;
+  if (!token || !botUserId || !workerUrl || !sharedSecret) throw new Error("Missing gateway staging configuration");
+  if (!validGatewaySecret(sharedSecret)) throw new Error("GATEWAY_SHARED_SECRET must have at least 32 characters, no whitespace and no placeholder value");
+  const upstream = new URL(workerUrl);
+  if (upstream.protocol !== "https:" || upstream.username || upstream.password || upstream.search || upstream.hash) {
+    throw new Error("STAGING_WORKER_URL must be HTTPS without credentials, query or fragment");
+  }
+  if (env.GATEWAY_VALIDATE_ONLY === "1") {
+    log("runtime_validated", { node: process.versions.node });
+    return { ready: Promise.resolve(), async shutdown() {} };
+  }
+
+  const client = createClient(gatewayClientOptions());
+  const seen = new Set();
+  const pending = new Set();
+  const typingTimers = new Set();
+  let stopped = false;
+  let verified = false;
+  let shutdownPromise;
+  let resolveReady;
+  let rejectReady;
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  // CLI failures are logged with a fixed category, not token-containing SDK errors.
+  ready.catch(() => undefined);
+
+  const onReady = () => {
+    if (stopped) return;
+    if (client.user?.id !== botUserId) {
+      log("startup_failure", { category: "bot_identity_mismatch" });
+      rejectReady(new Error("DISCORD_BOT_USER_ID does not match the authenticated bot"));
+      void shutdown();
+      return;
+    }
+    verified = true;
+    log("READY");
+    resolveReady();
+  };
+  const onMessage = (message) => {
+    if (stopped || !verified || !message?.id || !message.channelId || !message.author?.id) return;
+    const normalized = {
+      id: message.id, channel_id: message.channelId, guild_id: message.guildId || undefined,
+      content: message.content, author: message.author, webhook_id: message.webhookId || undefined,
+    };
+    if (message.system || shouldIgnoreDiscordMessage(normalized, botUserId) || typeof message.content !== "string") return;
+    const prompt = message.guildId ? extractMentionPrompt(message.content, botUserId) : message.content.trim();
+    if (prompt === null || seen.has(message.id)) return;
+    seen.add(message.id);
+    // Keep only replay IDs, never prompt/output history. Worker is the durable dedupe authority.
+    if (seen.size > 1_000) seen.delete(seen.values().next().value);
+    const task = (async () => {
+      const gatewayStartedAt = Date.now();
+      const send = () => typing(message.channelId, token);
+      // Typing is cosmetic and must not block forwarding/authorization in the Worker.
+      void Promise.resolve().then(send).catch(() => undefined);
+      const timer = setInterval(() => { void Promise.resolve().then(send).catch(() => undefined); }, 8_000);
+      typingTimers.add(timer);
+      try {
+        const body = JSON.stringify({ messageId: message.id, channelId: message.channelId, prompt,
+          guildId: normalized.guild_id, userId: message.author.id, gatewayStartedAt });
+        await deliver({ body, workerUrl, sharedSecret });
+        log("request_complete", { gateway_ms: Date.now() - gatewayStartedAt });
+      } catch {
+        seen.delete(message.id);
+        log("request_failure", { category: "worker_delivery_failed" });
+      } finally {
+        clearInterval(timer);
+        typingTimers.delete(timer);
+      }
+    })();
+    pending.add(task);
+    void task.finally(() => pending.delete(task));
+  };
+  const onError = () => log("client_error", { category: "discord_client_error" });
+  const onShardError = () => log("client_error", { category: "discord_shard_error" });
+  const onReconnecting = () => log("reconnect_scheduled", { category: "discord_sdk_reconnect" });
+  const onResumed = () => log("RESUMED");
+  const onDisconnect = () => log("websocket_close", { category: "discord_sdk_disconnect" });
+  const handlers = [
+    [Events.ClientReady, onReady], [Events.MessageCreate, onMessage], [Events.Error, onError],
+    [Events.ShardError, onShardError], [Events.ShardReconnecting, onReconnecting],
+    [Events.ShardResume, onResumed], [Events.ShardDisconnect, onDisconnect],
+  ];
+  for (const [event, handler] of handlers) client.on(event, handler);
+  const signalShutdown = () => { void shutdown(); };
+  const shutdown = () => {
+    if (shutdownPromise) return shutdownPromise;
+    stopped = true;
+    verified = false;
+    rejectReady(new Error("Gateway stopped"));
+    processSignals.off("SIGINT", signalShutdown);
+    processSignals.off("SIGTERM", signalShutdown);
+    for (const [event, handler] of handlers) client.off(event, handler);
+    for (const timer of typingTimers) clearInterval(timer);
+    typingTimers.clear();
+    shutdownPromise = (async () => {
+      try { await client.destroy(); } catch { log("shutdown_failure", { category: "client_destroy_failed" }); }
+      // Let bounded in-flight Worker delivery finish; do not accept new Discord events.
+      await Promise.allSettled([...pending]);
+      log("stopped");
+    })();
+    return shutdownPromise;
+  };
+  processSignals.on("SIGINT", signalShutdown);
+  processSignals.on("SIGTERM", signalShutdown);
+  log("connecting", { transport: "discord.js" });
+  void Promise.resolve().then(() => client.login(token)).catch(() => {
+    log("startup_failure", { category: "discord_login_failed" });
+    rejectReady(new Error("Discord login failed"));
+    void shutdown();
+  });
+  return { ready, shutdown };
+};
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const gateway = startGateway();
+  gateway.ready.catch(() => { process.exitCode = 1; });
+}

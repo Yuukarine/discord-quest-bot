@@ -1,0 +1,26 @@
+# Discord / Gateway (staging credentials only)
+DISCORD_PUBLIC_KEY=PUBLIC_KEY
+DISCORD_BOT_TOKEN=BOT_TOKEN
+DISCORD_BOT_USER_ID=BOT_USER_ID
+STAGING_WORKER_URL=https://discord-vietapi-worker-staging.YOUR_SUBDOMAIN.workers.dev
+# Replace with >=32 truly random characters, e.g. openssl rand -hex 32. Placeholder is rejected.
+GATEWAY_SHARED_SECRET=LONG_RANDOM_SHARED_SECRET
+# Comma-separated trusted Discord user IDs; never grant based on display names.
+BOT_OWNER_IDS=
+# New provider. Pick exact model IDs from your account; no model name is assumed.
+LLM_API_KEY=YOUR_NEW_KEY
+LLM_MODEL=MODEL_ID
+LLM_BASE_URL=https://api.vilao.ai/v1
+LLM_API_FORMAT=chat/completions
+# Only messages format requires a technical output ceiling; match your model's capability.
+# No daily token budget or token-saving prompt is used.
+# LLM_MESSAGES_MAX_TOKENS=16384
+# Required safety classifier; prefer a trustworthy separate model/provider.
+SAFETY_MODEL=GUARD_MODEL_ID
+# Optional; otherwise shares LLM_API_KEY and LLM_BASE_URL.
+# SAFETY_API_KEY=SEPARATE_GUARD_KEY
+# SAFETY_BASE_URL=https://YOUR_TRUSTED_GUARD/v1
+# Only operator configuration can relax tone. Core safety never disabled.
+RELAXED_GUILD_IDS=
+# Comma-separated GUILD_ID:CHANNEL_ID pairs, NOT bare channel IDs.
+RELAXED_CHANNEL_IDS=
