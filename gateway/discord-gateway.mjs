@@ -93,7 +93,7 @@ export const startGateway = (env = process.env, {
   }
   if (env.GATEWAY_VALIDATE_ONLY === "1") {
     log("runtime_validated", { node: process.versions.node });
-    return { ready: Promise.resolve(), async shutdown() {} };
+    return { ready: Promise.resolve(), isReady: () => false, async shutdown() {} };
   }
 
   const client = createClient(gatewayClientOptions());
@@ -194,7 +194,7 @@ export const startGateway = (env = process.env, {
     rejectReady(new Error("Discord login failed"));
     void shutdown();
   });
-  return { ready, shutdown };
+  return { ready, shutdown, isReady: () => !stopped && verified && client.isReady() };
 };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

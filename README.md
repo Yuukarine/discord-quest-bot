@@ -4,6 +4,8 @@ Bot Discord TypeScript gồm Cloudflare Worker + D1 + Queue và Node Gateway ch�
 Không còn VietAPI/Groq fallback, Weather, Wikipedia, runtime skill/persona cũ hoặc tool tự gọi API miễn phí.
 Delta Force được giữ riêng trong `archive/delta-force`, không import, không đăng ký lệnh, không nằm trong bundle.
 
+Hướng dẫn chạy online không cần bật máy: [Render + Cloudflare](docs/DEPLOY_RENDER_CLOUDFLARE.md).
+
 ## Quyền và quota — quy tắc hiện hành
 
 | Quyền lợi | Chủ bot | Người quản lí bot | Người dùng |

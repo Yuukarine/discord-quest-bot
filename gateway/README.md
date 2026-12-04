@@ -76,3 +76,12 @@ license Apache-2.0; npm metadata yêu cầu Node >=18 (dự án dùng >=22.13).
 không có lifecycle install script trong package này. Cài với `--ignore-scripts`.
 `npm audit` sau cài báo **0 vulnerabilities** tại thời điểm kiểm tra;
 đây không phải bảo đảm không còn mọi rủi ro chuỗi cung ứng.
+
+## Render Web Service
+
+Dùng `npm run gateway:render`, không dùng entry point Gateway thuần làm web service.
+Wrapper bind `0.0.0.0:$PORT` (mặc định10000), có `/health` cho liveness và `/ready`
+cho trạng thái Discord SDK hiện tại, không chỉ lần login đầu. Không công khai env,
+raw lỗi hoặc nội dung chat. SIGTERM đóng cả HTTP server và Gateway.
+
+Xem [hướng dẫn triển khai và kiểm thử](../docs/DEPLOY_RENDER_CLOUDFLARE.md).

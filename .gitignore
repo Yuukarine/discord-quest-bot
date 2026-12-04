@@ -19,3 +19,6 @@ AGENT.md
 .codex/
 .claude/
 skills-lock.json
+
+# Also ignore a local dependency symlink used by offline tests.
+/node_modules
