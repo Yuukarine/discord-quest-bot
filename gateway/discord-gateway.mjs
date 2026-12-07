@@ -157,7 +157,9 @@ export const gatewayClientOptions = () => ({
   allowedMentions: { parse: [] },
 });
 
-export const DEFAULT_LOGIN_TIMEOUT_MS = 180_000;
+// Disabled by default so Render Free shared-IP Cloudflare 429 Retry-After waits (often 3-10m)
+// complete cleanly without killing the process into a 502 crash loop. Set GATEWAY_LOGIN_TIMEOUT_MS > 0 to enforce a hard cutoff.
+export const DEFAULT_LOGIN_TIMEOUT_MS = 0;
 
 export const startGateway = (env = process.env, {
   createClient = (options) => new Client(options),
@@ -189,9 +191,11 @@ export const startGateway = (env = process.env, {
   const seen = new Set();
   const pending = new Set();
   const typingTimers = new Set();
+  const loginStartedAt = Date.now();
   let stopped = false;
   let verified = false;
   let loginWatchdog = null;
+  let loginProgressTimer = null;
   let shutdownPromise;
   let resolveReady;
   let rejectReady;
@@ -203,6 +207,10 @@ export const startGateway = (env = process.env, {
     if (loginWatchdog !== null) {
       clearTimeout(loginWatchdog);
       loginWatchdog = null;
+    }
+    if (loginProgressTimer !== null) {
+      clearInterval(loginProgressTimer);
+      loginProgressTimer = null;
     }
   };
 
@@ -216,7 +224,7 @@ export const startGateway = (env = process.env, {
       return;
     }
     verified = true;
-    log("READY");
+    log("READY", { login_ms: Date.now() - loginStartedAt });
     resolveReady();
   };
   const onMessage = (message) => {
@@ -343,6 +351,11 @@ export const startGateway = (env = process.env, {
   };
   processSignals.on("SIGINT", signalShutdown);
   processSignals.on("SIGTERM", signalShutdown);
+  loginProgressTimer = setInterval(() => {
+    if (stopped || verified) return;
+    log("discord_login_waiting", { elapsed_ms: Date.now() - loginStartedAt });
+  }, 60_000);
+  loginProgressTimer.unref?.();
   if (effectiveLoginTimeoutMs > 0) {
     loginWatchdog = setTimeout(() => {
       if (stopped || verified) return;
