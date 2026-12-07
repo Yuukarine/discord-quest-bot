@@ -78,15 +78,17 @@ function jobPlatform(job: LLMQueueMessage): BotPlatform {
   return job.platform === "telegram" ? "telegram" : "discord";
 }
 
-function policyContextForJob(job: LLMQueueMessage): ChatContext {
-  if (jobPlatform(job) === "telegram") {
+function policyContextForJob(job: LLMQueueMessage): ChatContext & { platform: BotPlatform } {
+  const platform = jobPlatform(job);
+  if (platform === "telegram") {
     return {
       isDM: Boolean(job.isDM),
       guildId: job.isDM ? undefined : job.guildId,
       channelId: job.channelId,
+      platform: "telegram",
     };
   }
-  return job;
+  return { ...job, platform: "discord" };
 }
 
 async function isDMRevoked(env: Env, job: LLMQueueMessage): Promise<boolean> {

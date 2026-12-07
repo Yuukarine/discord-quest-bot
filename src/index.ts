@@ -11,6 +11,8 @@ import { userTier, type UserTier } from "./permissions";
 import { handleModerationInteraction } from "./discord-admin";
 import { handleAutoModInteraction, openAutoModKeywords } from "./automod";
 import { handleTelegramSetup, handleTelegramWebhook } from "./telegram";
+import { handleTelegramWebAppApi } from "./telegram-webapp-api";
+import { renderTelegramWebAppResponse } from "./telegram-webapp-ui";
 import { sanitizeDiscordImageRefs } from "./vision";
 
 export type { Env } from "./llm-queue";
@@ -56,6 +58,10 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
   return async (request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> => {
     const path = new URL(request.url).pathname;
     if (request.method === "GET" && path === "/health") return json({ status: "ok" });
+    if (request.method === "GET" && path === "/telegram/app") return renderTelegramWebAppResponse();
+    if (path.startsWith("/telegram/app/api/")) {
+      return handleTelegramWebAppApi(request, env, dependencies.fetch ?? fetch);
+    }
     if (request.method === "GET" && path === "/ready") {
       if (!configurationReady(env)) return json({ status: "not_ready" }, 503);
       try {
@@ -80,6 +86,7 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
           env.LLM_USAGE_DB.prepare("SELECT key FROM bot_global_policy LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT nonce FROM bot_panel_actions LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT id FROM bot_panel_audit LIMIT 1"),
+          env.LLM_USAGE_DB.prepare("SELECT entity_id FROM bot_directory_labels LIMIT 1"),
         ]);
         return json({ status: "ready" });
       } catch { return json({ status: "not_ready" }, 503); }

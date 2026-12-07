@@ -19,21 +19,44 @@ export const MANAGER_CAPABILITIES = [
 export type ManagerCapability = (typeof MANAGER_CAPABILITIES)[number];
 
 export const CAPABILITY_LABELS: Record<ManagerCapability, string> = {
-  view_dashboard: "Xem Dashboard thống kê 48h",
-  view_servers: "Xem danh sách Server/Nhóm",
-  view_audit_logs: "Xem nhật ký Audit & Lỗi",
-  manage_guild_ai: "Bật/tắt AI & chọn kênh server",
-  manage_guild_memory: "Cấu hình Memory & Ngữ cảnh chung",
-  manage_ai_features: "Bật/tắt Vision (ảnh) & Code-as-File",
-  manage_quota_policy: "Chỉnh quota nhóm (trong trần 2.000)",
-  use_moderation: "Dùng /moderate (cần quyền Discord riêng)",
-  use_automod: "Dùng /automod (cần quyền Discord riêng)",
-  clean_bot_messages: "Dọn tin nhắn của chính bot (/clean)",
-  send_announcement: "Gửi thông báo vào 1 nhóm được phép",
-  emergency_pause_global: "Tạm dừng AI khẩn cấp toàn bot",
+  view_dashboard: "Xem báo cáo hoạt động 48 giờ",
+  view_servers: "Xem danh sách nhóm/server",
+  view_audit_logs: "Xem lịch sử thao tác & sự cố",
+  manage_guild_ai: "Bật/tắt AI & chọn kênh hoạt động",
+  manage_guild_memory: "Bật/tắt trí nhớ & hiểu nhiều người chat",
+  manage_ai_features: "Bật/tắt đọc ảnh & gửi code thành tệp",
+  manage_quota_policy: "Đổi giới hạn lượt hỏi mỗi ngày",
+  use_moderation: "Quản lý thành viên (tắt tiếng, đuổi, chặn, xóa tin)",
+  use_automod: "Chỉnh bộ lọc tự động AutoMod (Discord)",
+  clean_bot_messages: "Dọn tin nhắn gần đây của bot",
+  send_announcement: "Gửi thông báo vào nhóm được giao",
+  emergency_pause_global: "Tạm dừng AI khẩn cấp toàn nền tảng",
 };
 
+export const TELEGRAM_CAPABILITIES: readonly ManagerCapability[] = MANAGER_CAPABILITIES.filter(c => c !== "use_automod");
+export const DISCORD_CAPABILITIES: readonly ManagerCapability[] = MANAGER_CAPABILITIES;
+
+export const CAPABILITY_GROUPS: ReadonlyArray<{ title: string; items: readonly ManagerCapability[] }> = [
+  { title: "Theo dõi & Báo cáo", items: ["view_dashboard", "view_servers", "view_audit_logs"] },
+  { title: "Cài đặt AI trong nhóm", items: ["manage_guild_ai", "manage_guild_memory", "manage_ai_features", "manage_quota_policy"] },
+  { title: "Quản lý nhóm & Tin nhắn", items: ["use_moderation", "use_automod", "clean_bot_messages"] },
+  { title: "Thông báo & Khẩn cấp", items: ["send_announcement", "emergency_pause_global"] },
+];
+
 export type ManagerPreset = "observer" | "operator" | "moderator" | "custom";
+
+export const PRESET_LABELS: Record<ManagerPreset, string> = {
+  observer: "Chỉ xem",
+  operator: "Vận hành",
+  moderator: "Điều hành đầy đủ",
+  custom: "Tự chọn",
+};
+
+export const PRESET_DESCRIPTIONS: Record<Exclude<ManagerPreset, "custom">, string> = {
+  observer: "Chỉ xem báo cáo, danh sách nhóm và lịch sử thao tác.",
+  operator: "Xem báo cáo, chỉnh cài đặt AI/trí nhớ/tính năng và dọn tin nhắn của bot.",
+  moderator: "Đầy đủ quyền vận hành, đổi hạn mức, quản lý thành viên và gửi thông báo trong phạm vi được giao.",
+};
 
 export const MANAGER_PRESETS: Record<Exclude<ManagerPreset, "custom">, readonly ManagerCapability[]> = {
   observer: ["view_dashboard", "view_servers", "view_audit_logs"],

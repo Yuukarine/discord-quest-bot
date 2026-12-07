@@ -89,12 +89,17 @@ export async function getGlobalDefaults(db: D1Database): Promise<{
 /** Full policy including multi-user shared context, vision, code-as-file, quota override, and server block state. */
 export async function getExtendedAIPolicy(
   db: D1Database,
-  context: { guildId?: string; channelId?: string; isDM?: boolean },
+  context: { guildId?: string; channelId?: string; isDM?: boolean; platform?: "discord" | "telegram" },
 ): Promise<ExtendedAIPolicy> {
-  const rows = await db.prepare("SELECT * FROM bot_ai_settings WHERE scope_id IN (?, ?)").bind(GLOBAL, context.isDM ? GLOBAL : context.guildId ?? "").all<Settings>();
+  const inferredPlatform = context.platform ?? (context.guildId?.startsWith("tg:") ? "telegram" : "discord");
+  const platformGlobal = inferredPlatform === "telegram" ? "global_telegram" : "global_discord";
+  const scope = context.isDM ? GLOBAL : context.guildId ?? "";
+  const rows = await db.prepare("SELECT * FROM bot_ai_settings WHERE scope_id IN (?, ?, ?)")
+    .bind(GLOBAL, platformGlobal, scope).all<Settings>();
   const global = rows.results.find(x => x.scope_id === GLOBAL);
+  const platRow = rows.results.find(x => x.scope_id === platformGlobal);
   const defaults = await getGlobalDefaults(db);
-  if (global && global.ai_enabled !== 1) {
+  if ((global && global.ai_enabled !== 1) || (platRow && platRow.ai_enabled !== 1)) {
     return {
       allowed: false,
       memoryEnabled: false,
@@ -148,7 +153,7 @@ export async function getExtendedAIPolicy(
 /** Global pause applies to every rank and DM. Missing tables/DB failures must propagate to caller (fail closed). */
 export async function getAIPolicy(
   db: D1Database,
-  context: { guildId?: string; channelId?: string; isDM?: boolean },
+  context: { guildId?: string; channelId?: string; isDM?: boolean; platform?: "discord" | "telegram" },
 ): Promise<AIPolicy> {
   const full = await getExtendedAIPolicy(db, context);
   return { allowed: full.allowed, memoryEnabled: full.memoryEnabled };
@@ -195,7 +200,7 @@ function draftView(
   caps: { ai: boolean; memory: boolean; features: boolean } = { ai: true, memory: true, features: true },
 ) {
   const key = `${draft.nonce}:${draft.revision}`, ids = channels(draft.allowed_channels);
-  const sharedLabel = normalizeSharedMode(draft.shared_context_mode) === "reply_and_thread" ? "Bật (Reply & Thread)" : "Tắt (chỉ cá nhân)";
+  const sharedLabel = normalizeSharedMode(draft.shared_context_mode) === "reply_and_thread" ? "Đang bật (Reply & Chủ đề)" : "Đang tắt (chỉ 1-1)";
   const quotaLabel = typeof draft.daily_quota_override === "number"
     ? `${draft.daily_quota_override.toLocaleString("vi-VN")}/${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")}`
     : `${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")}`;
@@ -203,38 +208,38 @@ function draftView(
     flags: 64,
     allowed_mentions: mentions,
     embeds: [{
-      title: "Yuuka · Cấu hình AI server",
+      title: "Yuuka · Cài đặt AI cho server",
       color: 0x8b5cf6,
-      description: "Bản nháp riêng · chỉ lưu khi bấm Save. Hết hạn sau 15 phút. Memory cá nhân cần /memory on; Ngữ cảnh chung hoạt động theo Reply & Thread. Quyền bot được kiểm tra lại ở mỗi thao tác.",
+      description: "Bản nháp riêng · thay đổi chỉ áp dụng sau khi bấm Lưu (hết hạn sau 15 phút). Trí nhớ cá nhân cần thành viên tự bật /memory on; chế độ nhiều người hoạt động khi reply hoặc chat trong chủ đề.",
       fields: [
-        { name: "AI", value: draft.ai_enabled ? "Bật" : "Tắt", inline: true },
-        { name: "Memory server (cần user opt-in)", value: draft.memory_enabled ? "Bật" : "Tắt", inline: true },
-        { name: "Ngữ cảnh chung đa người dùng", value: sharedLabel, inline: true },
-        { name: "Vision (đọc ảnh) · Code-as-File", value: `${draft.vision_enabled !== 0 ? "Vision Bật" : "Vision Tắt"} · ${draft.code_file_enabled !== 0 ? "File Code Bật" : "File Code Tắt"}`, inline: true },
-        { name: "Kênh được dùng", value: ids.join(", ") || "Mọi kênh bot có quyền truy cập" },
-        { name: "Giới hạn cố định", value: `${quotaLabel} request AI/ngày Việt Nam/nhóm; owner/manager miễn lượt. Không hiển thị bí mật tại đây.` },
+        { name: "Trả lời AI", value: draft.ai_enabled ? "Bật" : "Tắt", inline: true },
+        { name: "Trí nhớ server (24 giờ)", value: draft.memory_enabled ? "Bật" : "Tắt", inline: true },
+        { name: "Hiểu nhiều người cùng chat", value: sharedLabel, inline: true },
+        { name: "Đọc ảnh · Tự gửi tệp code", value: `${draft.vision_enabled !== 0 ? "Đọc ảnh: Bật" : "Đọc ảnh: Tắt"} · ${draft.code_file_enabled !== 0 ? "Tệp code: Bật" : "Tệp code: Tắt"}`, inline: true },
+        { name: "Kênh được phép dùng AI", value: ids.join(", ") || "Mọi kênh bot có quyền truy cập" },
+        { name: "Giới hạn lượt hỏi mỗi ngày", value: `${quotaLabel} lượt/ngày (làm mới 00:00 Việt Nam); Chủ bot và Quản trị viên được miễn lượt.` },
       ],
     }],
     components: [
       row(
         button("Bật/tắt AI", `settings:ai:${key}`, 2, !caps.ai),
-        button("Bật/tắt memory", `settings:memory:${key}`, 2, !caps.memory),
+        button("Bật/tắt trí nhớ", `settings:memory:${key}`, 2, !caps.memory),
         button("Chọn kênh", `settings:channels:${key}`, 2, !caps.ai),
       ),
       row(
-        button("Save", `settings:save:${key}`, 3),
-        button("Cancel", `settings:cancel:${key}`, 4),
-        button("Reload", `settings:reload:${key}`),
-        button("Ngữ cảnh chung", `settings:shared:${key}`, 2, !caps.memory),
-        button("Vision / File", `settings:vision:${key}`, 2, !caps.features),
+        button("Lưu cài đặt", `settings:save:${key}`, 3),
+        button("Hủy", `settings:cancel:${key}`, 4),
+        button("Tải lại", `settings:reload:${key}`),
+        button("Nhiều người chat", `settings:shared:${key}`, 2, !caps.memory),
+        button("Đọc hình ảnh", `settings:vision:${key}`, 2, !caps.features),
       ),
       row(
-        button(draft.code_file_enabled !== 0 ? "Tắt gửi file code" : "Bật gửi file code", `settings:codefile:${key}`, 2, !caps.features),
+        button(draft.code_file_enabled !== 0 ? "Tắt gửi tệp code" : "Bật gửi tệp code", `settings:codefile:${key}`, 2, !caps.features),
       ),
       row({
         type: 8,
         custom_id: `settings:channel-select:${key}`,
-        placeholder: "Chọn nhanh kênh được dùng AI (trống = mọi kênh)",
+        placeholder: "Chọn nhanh kênh được dùng AI (bỏ trống = mọi kênh)",
         channel_types: [0, 5, 10, 11, 12],
         min_values: 0,
         max_values: 25,

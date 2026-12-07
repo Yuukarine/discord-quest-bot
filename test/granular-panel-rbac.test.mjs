@@ -47,23 +47,49 @@ function seedManager(env, userId = "202", preset = "moderator", capabilities = [
   ).run(userId, preset, JSON.stringify(capabilities), allowedScopes === "*" ? "*" : JSON.stringify(allowedScopes), now);
 }
 
-describe("7-Tab Owner DM Control Panel & Granular Manager RBAC", () => {
-  it("renders all 7 Owner DM tabs while preserving legacy panelView buttons", async () => {
+describe("6-Tab Discord-Only Control Panel & Granular Manager RBAC", () => {
+  it("renders 6 strictly Discord-only Owner DM tabs, blocks Telegram leakage, and preserves legacy panelView buttons", async () => {
     const env = makeEnv();
     seedManager(env, "202", "operator");
+    seedManager(env, "tg:888", "operator"); // Telegram manager MUST NOT leak into Discord panel
+    env.LLM_USAGE_DB.sqlite.prepare("INSERT INTO bot_ai_settings(scope_id, ai_enabled) VALUES ('333', 1), ('tg:-100555', 1)").run();
 
     const root = await panelView(env);
     expect(root.components[0].components.map(c => c.custom_id)).toEqual(["panel:refresh", "panel:grant", "panel:revoke"]);
     expect(root.components[2].components[0].custom_id).toBe("panel:tab");
     expect(root.components[2].components[0].options.map(o => o.value)).toEqual([
-      "overview", "managers", "servers", "policy", "audit", "broadcast", "telegram",
+      "overview", "managers", "servers", "policy", "audit", "broadcast",
     ]);
 
-    for (const tab of ["overview", "managers", "servers", "policy", "audit", "broadcast", "telegram"]) {
+    for (const tab of ["overview", "managers", "servers", "policy", "audit", "broadcast"]) {
       const view = await panelClick(env, "101", "panel:tab", { values: [tab] });
       expect(view.data.embeds[0].title).toBeTruthy();
-      expect(JSON.stringify(view)).not.toContain(env.LLM_API_KEY);
+      const serialized = JSON.stringify(view);
+      expect(serialized).not.toContain(env.LLM_API_KEY);
+      expect(serialized).not.toContain("tg:888");
+      expect(serialized).not.toContain("tg:-100555");
     }
+
+    // Discord-only pause leaves Telegram AI unaffected!
+    const dcPause = await panelClick(env, "101", "panel:dc_ai_toggle");
+    await panelClick(env, "101", findConfirmId(dcPause));
+    expect((await getExtendedAIPolicy(env.LLM_USAGE_DB, { guildId: "333", platform: "discord" })).allowed).toBe(false);
+    expect((await getExtendedAIPolicy(env.LLM_USAGE_DB, { guildId: "tg:-100555", platform: "telegram" })).allowed).toBe(true);
+
+    // Friendly directory label + deep per-server feature switch from DM panel
+    await panelClick(env, "101", "panel:srv_label_modal:333", {
+      components: [{
+        components: [
+          { custom_id: "display_name", value: "Server Cộng Đồng" },
+          { custom_id: "note", value: "Ưu tiên hỗ trợ" },
+        ],
+      }],
+    }, 5);
+    const featPreview = await panelClick(env, "101", "panel:srv_feat:mem:333");
+    await panelClick(env, "101", findConfirmId(featPreview));
+    const detail = await panelClick(env, "101", "panel:srv_select", { values: ["333"] });
+    expect(detail.data.embeds[0].title).toContain("Server Cộng Đồng");
+    expect(detail.data.embeds[0].fields[3].value).toContain("Trí nhớ 24h: **Bật**");
   });
 
   it("lets Owner customize a Manager's preset, 12 capabilities, and allowed_scopes with 120s confirmation + audit", async () => {

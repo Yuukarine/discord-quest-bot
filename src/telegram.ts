@@ -5,6 +5,7 @@ import { hashGatewayMessageId } from "./gateway-auth";
 import type { Env, LLMQueueMessage } from "./llm-queue";
 import type { UserTier } from "./permissions";
 import { RequestBudget } from "./request-budget";
+import { upsertDirectoryLabel } from "./panel-labels";
 import {
   handleTgExtendedCallback,
   handleTgExtendedCommand,
@@ -175,7 +176,7 @@ interface TelegramUpdate {
     message_id?: number;
     message_thread_id?: number;
     from?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
-    chat?: { id?: number; type?: string };
+    chat?: { id?: number; type?: string; title?: string };
     text?: string;
     caption?: string;
     photo?: Array<{ file_id?: string; file_size?: number }>;
@@ -235,20 +236,20 @@ function telegramSpeakerName(from?: NonNullable<TelegramUpdate["message"]>["from
 export const TELEGRAM_COMMANDS = [
   { command: "start", description: "Bắt đầu & hướng dẫn dùng Yuuka AI" },
   { command: "help", description: "Xem danh sách lệnh & cách dùng" },
-  { command: "ask", description: "Hỏi Yuuka AI (dùng trong nhóm)" },
-  { command: "settings", description: "Cấu hình AI/Memory/Shared/Vision/File (nhóm)" },
-  { command: "dashboard", description: "Thống kê vận hành 48h không chứa nội dung chat" },
-  { command: "memory", description: "Bật/tắt/xem memory 24h (on/off/status)" },
-  { command: "forget", description: "Xóa memory & bắt đầu cuộc trò chuyện mới" },
-  { command: "quota", description: "Xem quota AI hôm nay của nhóm" },
-  { command: "profile", description: "Xem cấp quyền bot của bạn" },
-  { command: "status", description: "Trạng thái bot (Chủ bot / Quản lí)" },
-  { command: "panel", description: "Control Panel 7 Tab trong DM (Chủ bot)" },
-  { command: "admin_panel", description: "Panel Manager theo quyền được cấp (DM)" },
-  { command: "ai_control", description: "Tạm dừng / bật lại AI toàn hệ thống (DM)" },
-  { command: "clean", description: "Dọn tin nhắn gần đây của chính bot (nhóm)" },
-  { command: "moderate", description: "Quản trị nhóm có xác nhận (mute/kick/ban/delete)" },
-  { command: "ping", description: "Kiểm tra bot phản hồi" },
+  { command: "ask", description: "Hỏi Yuuka AI trong nhóm" },
+  { command: "settings", description: "Cài đặt AI, trí nhớ, đọc ảnh & tệp code cho nhóm" },
+  { command: "dashboard", description: "Xem báo cáo hoạt động 48 giờ" },
+  { command: "memory", description: "Bật/tắt trí nhớ 24 giờ cho bạn (on/off/status)" },
+  { command: "forget", description: "Xóa trí nhớ & bắt đầu cuộc trò chuyện mới" },
+  { command: "quota", description: "Xem số lượt hỏi AI còn lại hôm nay của nhóm" },
+  { command: "profile", description: "Xem quyền hiện tại của bạn" },
+  { command: "status", description: "Kiểm tra tình trạng bot (Chủ bot / Quản trị viên)" },
+  { command: "panel", description: "Mở ứng dụng & bảng quản lý Telegram (Chủ bot)" },
+  { command: "admin_panel", description: "Mở ứng dụng quản lý dành cho Quản trị viên" },
+  { command: "ai_control", description: "Tạm dừng hoặc bật lại AI trên Telegram" },
+  { command: "clean", description: "Dọn tin nhắn gần đây của bot trong nhóm" },
+  { command: "moderate", description: "Quản lý thành viên nhóm (tắt tiếng, mời ra, chặn, xóa tin)" },
+  { command: "ping", description: "Kiểm tra bot có đang hoạt động" },
 ] as const;
 
 export async function handleTelegramSetup(
@@ -278,10 +279,10 @@ export async function handleTelegramSetup(
   };
   try {
     await tgJson("setMyDescription", {
-      description: "Yuuka AI · Trợ lý hỏi đáp thông minh, đọc hình ảnh, tự tách code dài thành file đính kèm, đồng bộ ngữ cảnh Reply/Forum Topic và Panel quản trị đầy đủ như Discord.",
+      description: "Yuuka AI · Trợ lý hỏi đáp thông minh, đọc hình ảnh, tự gửi code dài thành tệp, hiểu nhiều người cùng trò chuyện và có Ứng dụng Quản lý ngay trong Telegram.",
     });
     await tgJson("setMyShortDescription", {
-      short_description: "Trợ lý Yuuka AI · Hỏi đáp, đọc ảnh, file code, ngữ cảnh nhóm & Control Panel 7 Tab.",
+      short_description: "Trợ lý Yuuka AI · Hỏi đáp, đọc ảnh, tệp code & Ứng dụng Quản lý ngay trong Telegram.",
     });
     const dmOnly = new Set(["panel", "admin_panel", "ai_control"]);
     const groupOnly = new Set(["settings", "clean", "moderate", "ask"]);
@@ -345,6 +346,8 @@ export async function handleTelegramWebhook(
     return new Response("Invalid JSON", { status: 400 });
   }
 
+  const appOrigin = new URL(request.url).origin;
+
   const replyText = async (chatId: string, text: string, replyTo?: string, replyMarkup?: Record<string, unknown>, threadId?: string) => {
     await sendTelegramChunk(chatId, text, env.TELEGRAM_BOT_TOKEN, fetcher, {
       seq: 0,
@@ -354,7 +357,7 @@ export async function handleTelegramWebhook(
     });
   };
 
-  // Inline keyboard callbacks (both legacy tgpanel:* and full interactive Discord-parity panels).
+  // Inline keyboard callbacks (both legacy tgpanel:* and Telegram-only interactive panels).
   if (update.callback_query?.from?.id && update.callback_query.message?.chat?.id) {
     const cb = update.callback_query;
     const actorId = String(cb.from!.id);
@@ -373,6 +376,7 @@ export async function handleTelegramWebhook(
           chatId,
           messageId: cb.message?.message_id,
           isDM,
+          appOrigin,
           fetcher,
           answerCb,
         });
@@ -384,13 +388,13 @@ export async function handleTelegramWebhook(
           await answerCb("Thao tác không hợp lệ hoặc đã hết hạn.");
         }
       } catch {
-        await answerCb("Lỗi xử lý panel. Thử mở lại lệnh.");
+        await answerCb("Lỗi xử lý bảng quản lý. Thử mở lại lệnh.");
       }
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
 
     if (!isDM || !telegramOwnerIds(env).has(actorId)) {
-      await answerCb("Chỉ chủ bot mới được xác nhận trong DM.");
+      await answerCb("Chỉ chủ bot mới được xác nhận trong tin nhắn riêng.");
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
     const match = cbData.match(/^tgpanel:(confirm|cancel):([0-9a-f]{32})$/);
@@ -410,7 +414,7 @@ export async function handleTelegramWebhook(
     if (decision === "cancel") {
       await env.LLM_USAGE_DB.prepare("UPDATE bot_panel_confirmations SET consumed_at = ? WHERE nonce = ?").bind(now, nonce).run();
       await answerCb("Đã hủy.");
-      await replyText(chatId, "Đã hủy thay đổi quyền quản lí Telegram.");
+      await replyText(chatId, "Đã hủy thay đổi quyền quản trị viên Telegram.");
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
     const mutation = record.action === "grant"
@@ -463,6 +467,26 @@ export async function handleTelegramWebhook(
   const commandArg = (cmdMatch?.[2] ?? "").trim();
   const scope = isDM ? `tg:dm:${userId}` : `tg:${chatId}`;
 
+  // Best-effort capture of friendly Telegram group titles & manager display names for the Mini App directory.
+  if (!isDM && typeof msg.chat.title === "string" && msg.chat.title.trim()) {
+    await upsertDirectoryLabel(env.LLM_USAGE_DB, {
+      entityId: scope,
+      platform: "telegram",
+      kind: "scope",
+      displayName: msg.chat.title,
+      preserveNote: true,
+    });
+  }
+  if (tier === "manager" && speakerName) {
+    await upsertDirectoryLabel(env.LLM_USAGE_DB, {
+      entityId: tgManagerKey(userId),
+      platform: "telegram",
+      kind: "manager",
+      displayName: speakerName,
+      preserveNote: true,
+    });
+  }
+
   if (command === "ping") {
     await replyText(chatId, "Pong!", messageId, undefined, threadId);
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
@@ -471,31 +495,32 @@ export async function handleTelegramWebhook(
   if (command === "start" || command === "help") {
     const botTag = env.TELEGRAM_BOT_USERNAME ? `@${env.TELEGRAM_BOT_USERNAME.replace(/^@/, "")}` : "@bot";
     const lines = [
-      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · đọc ảnh · gửi file code · ngữ cảnh đa người dùng).",
+      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · đọc hình ảnh · tự gửi code dài thành tệp · hiểu nhiều người cùng trò chuyện).",
       "",
       isDM
-        ? "• Trong DM này, bạn nhắn trực tiếp câu hỏi hoặc gửi ảnh kèm câu hỏi."
-        : `• Trong nhóm: dùng /ask <câu hỏi>, tag ${botTag}, hoặc reply trực tiếp tin nhắn của mình.`,
-      "• /memory on | off | status — Bật/tắt memory 24 giờ (opt-in).",
-      "• /forget — Xóa memory và bắt đầu hội thoại mới.",
-      "• /quota — Xem hạn mức AI hôm nay của nhóm (reset 00:00 giờ Việt Nam).",
-      "• /profile — Xem cấp quyền bot của bạn.",
-      "• /ping — Kiểm tra phản hồi nhanh.",
+        ? "• Trong tin nhắn riêng này, bạn nhắn trực tiếp câu hỏi hoặc gửi ảnh kèm câu hỏi."
+        : `• Trong nhóm: dùng /ask <câu hỏi>, gọi ${botTag}, hoặc trả lời trực tiếp tin nhắn của mình.`,
+      "• /memory on | off | status — Bật hoặc tắt trí nhớ 24 giờ cho riêng bạn.",
+      "• /forget — Xóa trí nhớ và bắt đầu cuộc trò chuyện mới.",
+      "• /quota — Xem số lượt hỏi AI hôm nay của nhóm (làm mới lúc 00:00 giờ Việt Nam).",
+      "• /profile — Xem quyền hiện tại của bạn.",
+      "• /ping — Kiểm tra bot có đang hoạt động.",
     ];
     if (tier !== "user") {
-      lines.push("", "Lệnh quản trị (Chủ bot / Quản lí theo phân quyền):");
+      lines.push("", "Công cụ quản lý (dành cho Chủ bot / Quản trị viên được phân công):");
       if (isDM) {
-        lines.push("• /panel — Control Panel 7 Tab (Owner) · /admin_panel — Panel Manager");
-        lines.push("• /ai_control — Tạm dừng/bật lại AI toàn bot");
-        lines.push("• /dashboard — Thống kê 48h toàn hệ thống");
-        lines.push("• /grant <id> · /revoke <id> · /setscope · /setquota · /broadcast");
+        lines.push("• /panel — Mở Ứng dụng & Bảng quản lý Telegram (Chủ bot)");
+        lines.push("• /admin_panel — Mở Ứng dụng quản lý cho Quản trị viên");
+        lines.push("• /ai_control — Tạm dừng hoặc bật lại AI riêng trên Telegram");
+        lines.push("• /dashboard — Xem báo cáo hoạt động 48 giờ trên Telegram");
+        lines.push("• /grant <ID> · /revoke <ID> · /setscope · /setquota · /broadcast");
       } else {
-        lines.push("• /settings — Cấu hình AI, Memory, Ngữ cảnh chung, Vision, File Code");
-        lines.push("• /dashboard — Thống kê 48h của nhóm");
-        lines.push("• /clean [1..50] — Dọn tin nhắn gần đây của chính bot");
-        lines.push("• /moderate <mute|unmute|kick|ban|delete> — Quản trị nhóm có xác nhận");
+        lines.push("• /settings — Cài đặt AI, trí nhớ, hiểu nhiều người chat, đọc ảnh & tệp code");
+        lines.push("• /dashboard — Xem báo cáo 48 giờ của nhóm");
+        lines.push("• /clean [1..50] — Dọn tin nhắn gần đây của bot");
+        lines.push("• /moderate <mute|unmute|kick|ban|delete> — Quản lý thành viên nhóm");
       }
-      lines.push("• /status — Trạng thái cấu hình bot");
+      lines.push("• /status — Kiểm tra tình trạng bot");
     }
     await replyText(chatId, lines.join("\n"), messageId, undefined, threadId);
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
@@ -508,6 +533,7 @@ export async function handleTelegramWebhook(
       chatId,
       scope,
       isDM,
+      appOrigin,
       replyMsg: msg.reply_to_message,
       fetcher,
     });
@@ -560,15 +586,20 @@ export async function handleTelegramWebhook(
       await replyText(chatId, "/status chỉ dành cho chủ bot và người quản lí bot.", messageId, undefined, threadId);
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
-    const label = { owner: "Chủ bot", manager: "Người quản lí", user: "Người dùng" }[tier];
-    const policy = await getExtendedAIPolicy(env.LLM_USAGE_DB, { isDM, guildId: isDM ? undefined : scope, channelId: chatId });
+    const label = { owner: "Chủ bot", manager: "Quản trị viên", user: "Thành viên" }[tier];
+    const policy = await getExtendedAIPolicy(env.LLM_USAGE_DB, {
+      isDM,
+      guildId: isDM ? undefined : scope,
+      channelId: chatId,
+      platform: "telegram",
+    });
     const used = isDM ? 0 : await new RequestBudget(env.LLM_USAGE_DB).usage(scope);
     const quotaText = isDM
-      ? "DM riêng: không tính quota nhóm."
-      : `Nhóm: ${used}/${policy.dailyQuotaLimit.toLocaleString("vi-VN")} request AI hôm nay (00:00 giờ Việt Nam).`;
+      ? "Tin nhắn riêng: không tính vào giới hạn lượt hỏi nhóm."
+      : `Nhóm: ${used}/${policy.dailyQuotaLimit.toLocaleString("vi-VN")} lượt hỏi AI hôm nay (làm mới 00:00 giờ Việt Nam).`;
     await replyText(
       chatId,
-      `${label}. ${quotaText} ${tier === "user" ? "Request của bạn tính vào quota nhóm." : "Bạn được miễn quota."}${command === "status" ? ` AI: ${configReady ? "đủ cấu hình" : "chưa đủ cấu hình"}; Delta Force: dormant.` : ""}`,
+      `${label}. ${quotaText} ${tier === "user" ? "Câu hỏi của bạn tính vào giới hạn của nhóm." : "Bạn được miễn giới hạn lượt hỏi."}${command === "status" ? ` AI: ${configReady ? "đủ cấu hình" : "chưa đủ cấu hình"}; Delta Force: tạm ẩn chờ API.` : ""}`,
       messageId,
       undefined,
       threadId,
@@ -619,6 +650,7 @@ export async function handleTelegramWebhook(
     isDM,
     guildId: isDM ? undefined : scope,
     channelId: chatId,
+    platform: "telegram",
   });
   if (!policy.allowed) {
     await replyText(

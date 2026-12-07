@@ -67,9 +67,12 @@ function createRecorder(extraHandler) {
 }
 
 describe("Telegram full Discord-parity features", () => {
-  it("navigates all 7 Owner DM tabs via inline buttons, edits manager capabilities/preset/ceiling/scopes with 120s confirm", async () => {
+  it("navigates all 6 Telegram-only Owner DM tabs, exposes Mini App button, blocks Discord leakage, and edits manager capabilities/preset/ceiling/scopes with 120s confirm", async () => {
     const env = makeEnv();
     seedTgManager(env, "2002", "moderator");
+    // Seed a Discord manager & Discord guild to verify ZERO leakage into Telegram panel!
+    env.LLM_USAGE_DB.sqlite.prepare("INSERT OR IGNORE INTO bot_managers(user_id, granted_by, created_at) VALUES ('999888', '101', ?)").run(Date.now());
+    env.LLM_USAGE_DB.sqlite.prepare("INSERT INTO bot_ai_settings(scope_id, ai_enabled) VALUES ('777666', 1)").run();
     const rec = createRecorder();
     const handler = createHandler({ fetch: rec.fetcher });
 
@@ -79,11 +82,13 @@ describe("Telegram full Discord-parity features", () => {
       message: { message_id: 10, from: { id: 1001, is_bot: false }, chat: { id: 1001, type: "private" }, text: "/panel" },
     }), env, ctx);
     const root = rec.lastView();
-    expect(root.text).toContain("Control Panel (Telegram Owner DM)");
-    expect(rec.allButtons(root).every(b => Buffer.byteLength(b.callback_data, "utf8") <= 64)).toBe(true);
+    expect(root.text).toContain("Bảng Quản Lý Telegram");
+    const rootBtns = rec.allButtons(root);
+    expect(rootBtns.some(b => b.web_app?.url === "https://worker.test/telegram/app")).toBe(true);
+    expect(rootBtns.filter(b => b.callback_data).every(b => Buffer.byteLength(b.callback_data, "utf8") <= 64)).toBe(true);
 
-    // Visit every single one of the 7 tabs via editMessageText
-    for (const tab of ["ov", "mg", "sv", "po", "au", "bc", "dc"]) {
+    // Visit every single one of the 6 Telegram-only tabs via editMessageText
+    for (const tab of ["ov", "mg", "sv", "po", "au", "bc"]) {
       await handler(postUpdate({
         update_id: 2,
         callback_query: {
@@ -95,7 +100,9 @@ describe("Telegram full Discord-parity features", () => {
       }), env, ctx);
       const view = rec.lastView();
       expect(view.text.length).toBeGreaterThan(20);
-      expect(rec.allButtons(view).every(b => Buffer.byteLength(b.callback_data, "utf8") <= 64)).toBe(true);
+      expect(view.text).not.toContain("999888");
+      expect(view.text).not.toContain("777666");
+      expect(rec.allButtons(view).filter(b => b.callback_data).every(b => Buffer.byteLength(b.callback_data, "utf8") <= 64)).toBe(true);
     }
 
     // Open Manager Detail -> click Observer preset -> confirm 120s
@@ -108,7 +115,7 @@ describe("Telegram full Discord-parity features", () => {
         data: "tgp:mp:tg:2002:o",
       },
     }), env, ctx);
-    const confirmPreset = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgp:ac:"));
+    const confirmPreset = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgp:ac:"));
     expect(confirmPreset).toBeTruthy();
     // Not mutated before confirm
     expect((await getManagerProfile(env.LLM_USAGE_DB, "tg:2002")).preset).toBe("moderator");
@@ -134,7 +141,7 @@ describe("Telegram full Discord-parity features", () => {
         data: "tgp:mc:tg:2002:3",
       },
     }), env, ctx);
-    const confirmCap = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgp:ac:"));
+    const confirmCap = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgp:ac:"));
     await handler(postUpdate({
       update_id: 6,
       callback_query: {
@@ -156,7 +163,7 @@ describe("Telegram full Discord-parity features", () => {
         data: "tgp:cs:3",
       },
     }), env, ctx);
-    const confirmCeil = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgp:ac:"));
+    const confirmCeil = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgp:ac:"));
     await handler(postUpdate({
       update_id: 8,
       callback_query: {
@@ -173,7 +180,7 @@ describe("Telegram full Discord-parity features", () => {
       update_id: 9,
       message: { message_id: 11, from: { id: 1001, is_bot: false }, chat: { id: 1001, type: "private" }, text: "/setscope tg:2002 tg:-100555" },
     }), env, ctx);
-    const confirmScope = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgp:ac:"));
+    const confirmScope = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgp:ac:"));
     await handler(postUpdate({
       update_id: 10,
       callback_query: {
@@ -186,7 +193,7 @@ describe("Telegram full Discord-parity features", () => {
     expect((await getManagerProfile(env.LLM_USAGE_DB, "tg:2002")).allowedScopes).toEqual(["tg:-100555"]);
   });
 
-  it("enforces group /settings draft panel with CAS Save, /ai_control emergency pause (Manager pause-only), and /dashboard", async () => {
+  it("enforces group /settings draft panel with CAS Save, Telegram-only /ai_control emergency pause (Manager pause-only), and /dashboard", async () => {
     const env = makeEnv();
     seedTgManager(env, "2002", "custom", ["manage_guild_memory", "view_dashboard", "emergency_pause_global"], ["tg:-100555"]);
     const rec = createRecorder();
@@ -195,31 +202,33 @@ describe("Telegram full Discord-parity features", () => {
     // Manager opens /settings in allowed group -100555 -> can toggle Memory & Shared Context, NOT AI!
     await handler(postUpdate({
       update_id: 1,
-      message: { message_id: 20, from: { id: 2002, is_bot: false }, chat: { id: -100555, type: "supergroup" }, text: "/settings" },
+      message: { message_id: 20, from: { id: 2002, is_bot: false }, chat: { id: -100555, type: "supergroup", title: "Nhóm Kỹ Thuật" }, text: "/settings" },
     }), env, ctx);
     const sView = rec.lastView();
     const btns = rec.allButtons(sView);
-    expect(btns.some(b => b.callback_data.startsWith("tgset:a:"))).toBe(false); // no manage_guild_ai
-    const memBtn = btns.find(b => b.callback_data.startsWith("tgset:m:"));
+    expect(btns.some(b => b.callback_data?.startsWith("tgset:a:"))).toBe(false); // no manage_guild_ai
+    const memBtn = btns.find(b => b.callback_data?.startsWith("tgset:m:"));
     expect(memBtn).toBeTruthy();
+    // Group title auto-captured into bot_directory_labels
+    expect(env.LLM_USAGE_DB.sqlite.prepare("SELECT display_name FROM bot_directory_labels WHERE entity_id = 'tg:-100555'").get().display_name).toBe("Nhóm Kỹ Thuật");
 
     // Toggle Memory on -> Toggle Shared Context on -> Save
     await handler(postUpdate({
       update_id: 2,
       callback_query: { id: "s1", from: { id: 2002, is_bot: false }, message: { message_id: 501, chat: { id: -100555, type: "supergroup" } }, data: memBtn.callback_data },
     }), env, ctx);
-    const sharedBtn = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgset:h:"));
+    const sharedBtn = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgset:h:"));
     await handler(postUpdate({
       update_id: 3,
       callback_query: { id: "s2", from: { id: 2002, is_bot: false }, message: { message_id: 501, chat: { id: -100555, type: "supergroup" } }, data: sharedBtn.callback_data },
     }), env, ctx);
-    const saveBtn = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgset:s:"));
+    const saveBtn = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgset:s:"));
     await handler(postUpdate({
       update_id: 4,
       callback_query: { id: "s3", from: { id: 2002, is_bot: false }, message: { message_id: 501, chat: { id: -100555, type: "supergroup" } }, data: saveBtn.callback_data },
     }), env, ctx);
 
-    const pol = await getExtendedAIPolicy(env.LLM_USAGE_DB, { guildId: "tg:-100555", channelId: "-100555" });
+    const pol = await getExtendedAIPolicy(env.LLM_USAGE_DB, { guildId: "tg:-100555", channelId: "-100555", platform: "telegram" });
     expect(pol.memoryEnabled).toBe(true);
     expect(pol.sharedContextMode).toBe("reply_and_thread");
 
@@ -228,16 +237,16 @@ describe("Telegram full Discord-parity features", () => {
       update_id: 5,
       message: { message_id: 21, from: { id: 2002, is_bot: false }, chat: { id: -100999, type: "supergroup" }, text: "/settings" },
     }), env, ctx);
-    expect(rec.lastView().text).toContain("Chỉ chủ bot");
+    expect(rec.lastView().text).toContain("Chỉ Chủ bot");
 
     // /dashboard works in allowed group -100555
     await handler(postUpdate({
       update_id: 6,
       message: { message_id: 22, from: { id: 2002, is_bot: false }, chat: { id: -100555, type: "supergroup" }, text: "/dashboard" },
     }), env, ctx);
-    expect(rec.lastView().text).toContain("Dashboard 48h");
+    expect(rec.lastView().text).toContain("Báo cáo hoạt động 48 giờ");
 
-    // /ai_control in DM: Manager with emergency_pause_global can pause, CANNOT resume!
+    // /ai_control in DM: Manager with emergency_pause_global can pause Telegram ONLY, CANNOT resume, and Discord stays ON!
     await handler(postUpdate({
       update_id: 7,
       message: { message_id: 23, from: { id: 2002, is_bot: false }, chat: { id: 2002, type: "private" }, text: "/ai_control" },
@@ -246,19 +255,20 @@ describe("Telegram full Discord-parity features", () => {
       update_id: 8,
       callback_query: { id: "ai1", from: { id: 2002, is_bot: false }, message: { message_id: 506, chat: { id: 2002, type: "private" } }, data: "tgai:p" },
     }), env, ctx);
-    const aiConfirm = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgai:c:"));
+    const aiConfirm = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgai:c:"));
     await handler(postUpdate({
       update_id: 9,
       callback_query: { id: "ai2", from: { id: 2002, is_bot: false }, message: { message_id: 506, chat: { id: 2002, type: "private" } }, data: aiConfirm.callback_data },
     }), env, ctx);
-    expect((await getExtendedAIPolicy(env.LLM_USAGE_DB, { isDM: true })).allowed).toBe(false);
+    expect((await getExtendedAIPolicy(env.LLM_USAGE_DB, { isDM: true, platform: "telegram" })).allowed).toBe(false);
+    expect((await getExtendedAIPolicy(env.LLM_USAGE_DB, { guildId: "333", platform: "discord" })).allowed).toBe(true);
 
     // Manager tries to resume -> blocked!
     await handler(postUpdate({
       update_id: 10,
       callback_query: { id: "ai3", from: { id: 2002, is_bot: false }, message: { message_id: 506, chat: { id: 2002, type: "private" } }, data: "tgai:r" },
     }), env, ctx);
-    expect((await getExtendedAIPolicy(env.LLM_USAGE_DB, { isDM: true })).allowed).toBe(false);
+    expect((await getExtendedAIPolicy(env.LLM_USAGE_DB, { isDM: true, platform: "telegram" })).allowed).toBe(false);
   });
 
   it("supports confirmed bot-only /clean, dual-party confirmed /moderate, confirmed /broadcast, and inline conversation forget button", async () => {
@@ -315,13 +325,13 @@ describe("Telegram full Discord-parity features", () => {
       update_id: 5,
       message: { message_id: 32, from: { id: 2002, is_bot: false }, chat: { id: 2002, type: "private" }, text: "/broadcast all Hello" },
     }), env, ctx);
-    expect(rec.lastView().text).toContain("Chỉ chủ bot");
+    expect(rec.lastView().text).toContain("Chỉ Chủ bot");
 
     await handler(postUpdate({
       update_id: 6,
       message: { message_id: 33, from: { id: 2002, is_bot: false }, chat: { id: 2002, type: "private" }, text: "/broadcast tg:-100555 Bảo trì xong" },
     }), env, ctx);
-    const bcConfirm = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tga:ac:"));
+    const bcConfirm = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tga:ac:"));
     await handler(postUpdate({
       update_id: 7,
       callback_query: { id: "bc1", from: { id: 2002, is_bot: false }, message: { message_id: 503, chat: { id: 2002, type: "private" } }, data: bcConfirm.callback_data },
@@ -343,12 +353,12 @@ describe("Telegram full Discord-parity features", () => {
       provider: { async complete() { return "Đã nhớ rồi nè!"; } },
       chunkDelayMs: 0,
     });
-    const forgetBtn = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgchat:f:"));
+    const forgetBtn = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgchat:f:"));
     expect(forgetBtn).toBeTruthy();
     await handler(postUpdate({
       update_id: 10,
       callback_query: { id: "fg1", from: { id: 1001, is_bot: false }, message: { message_id: 509, chat: { id: 1001, type: "private" } }, data: forgetBtn.callback_data },
     }), env, ctx);
-    expect(rec.lastView().text).toContain("Đã xóa memory");
+    expect(rec.lastView().text).toContain("Đã xóa trí nhớ");
   });
 });

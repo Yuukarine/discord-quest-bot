@@ -1,21 +1,25 @@
 import { getGlobalDefaults, type SharedContextMode } from "./bot-settings";
 import { Conversations } from "./conversations";
-import { sendGuildAnnouncement } from "./discord-rest";
 import type { Env } from "./llm-queue";
+import {
+  loadDirectoryLabels,
+  translateAuditAction,
+  translateOutcome,
+} from "./panel-labels";
 import {
   CAPABILITY_LABELS,
   effectiveManagerCapabilities,
   getManagerPolicyCeiling,
   getManagerProfile,
   inferPreset,
-  MANAGER_CAPABILITIES,
   MANAGER_PRESETS,
   parseAllowedScopes,
   parseCapabilities,
-  sanitizeAllowedScopes,
+  PRESET_LABELS,
   sanitizeCapabilities,
   scopeAllowed,
   serializeAllowedScopes,
+  TELEGRAM_CAPABILITIES,
   type ManagerCapability,
   type ManagerPreset,
 } from "./permissions";
@@ -25,18 +29,19 @@ import { sendTelegramChunk, telegramOwnerIds } from "./telegram";
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 const CONFIRM_TTL_MS = 120_000;
 const SETTINGS_DRAFT_TTL_MS = 15 * 60_000;
-const GLOBAL = "global";
+const GLOBAL_TG = "global_telegram";
 
-type TgTab = "ov" | "mg" | "sv" | "po" | "au" | "bc" | "dc";
-type TgButton = { text: string; callback_data: string };
+type TgTab = "ov" | "mg" | "sv" | "po" | "au" | "bc";
+type TgButton = { text: string; callback_data: string } | { text: string; web_app: { url: string } };
 export interface TgRenderedView {
   text: string;
   replyMarkup?: { inline_keyboard: TgButton[][] };
 }
 
+const TG_CAP_SET = new Set<string>(TELEGRAM_CAPABILITIES);
 const tgManagerKey = (userId: string): string => `tg:${userId}`;
-const validScopeId = (s: string): boolean => /^(?:\d{1,20}|tg:-?\d{1,20})$/.test(s);
-const validManagerId = (s: string): boolean => /^(?:tg:)?\d{1,20}$/.test(s);
+const validTgScopeId = (s: string): boolean => /^tg:-\d{1,20}$/.test(s);
+const validTgManagerId = (s: string): boolean => /^tg:\d{1,20}$/.test(s);
 const tgUserId = (s: string): boolean => /^\d{1,20}$/.test(s);
 const nonceHex = (): string =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
@@ -48,19 +53,52 @@ const PRESET_CODES: Record<string, Exclude<ManagerPreset, "custom">> = {
 };
 
 const CAP_SHORT_LABELS: Record<ManagerCapability, string> = {
-  view_dashboard: "Dashboard",
-  view_servers: "Ds Nhóm",
-  view_audit_logs: "Audit",
-  manage_guild_ai: "AI Nhóm",
-  manage_guild_memory: "Memory",
-  manage_ai_features: "Vision/File",
-  manage_quota_policy: "Quota",
-  use_moderation: "Moderate",
-  use_automod: "AutoMod",
-  clean_bot_messages: "Clean Bot",
-  send_announcement: "Broadcast",
-  emergency_pause_global: "Pause Global",
+  view_dashboard: "Xem báo cáo",
+  view_servers: "Xem nhóm",
+  view_audit_logs: "Xem lịch sử",
+  manage_guild_ai: "Bật/tắt AI",
+  manage_guild_memory: "Trí nhớ nhóm",
+  manage_ai_features: "Ảnh & Tệp code",
+  manage_quota_policy: "Hạn mức ngày",
+  use_moderation: "Quản lý TV",
+  use_automod: "Bộ lọc tự động",
+  clean_bot_messages: "Dọn tin bot",
+  send_announcement: "Gửi thông báo",
+  emergency_pause_global: "Dừng khẩn cấp",
 };
+
+function normalizeTgScopeInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^-\d{1,20}$/.test(trimmed)) return `tg:${trimmed}`;
+  return trimmed;
+}
+
+function sanitizeTgScopes(input: string): "*" | string[] {
+  const t = input.trim();
+  if (!t || t === "*") return "*";
+  const unique: string[] = [];
+  for (const part of t.split(/[\s,]+/).filter(Boolean)) {
+    const norm = normalizeTgScopeInput(part);
+    if (validTgScopeId(norm) && !unique.includes(norm)) {
+      unique.push(norm);
+      if (unique.length >= 25) break;
+    }
+  }
+  return unique.length ? unique : "*";
+}
+
+function inferTgPreset(caps: Set<ManagerCapability>): ManagerPreset {
+  for (const preset of ["observer", "operator", "moderator"] as const) {
+    const expected = MANAGER_PRESETS[preset].filter(c => TG_CAP_SET.has(c));
+    if (caps.size === expected.length && expected.every(c => caps.has(c))) return preset;
+  }
+  return inferPreset(caps);
+}
+
+function webAppRow(appOrigin?: string): TgButton[][] {
+  if (!appOrigin || !/^https:\/\//i.test(appOrigin)) return [];
+  return [[{ text: "📱 Mở Ứng dụng Quản lý Yuuka", web_app: { url: `${appOrigin}/telegram/app` } }]];
+}
 
 export async function telegramApiJson<T = Record<string, unknown>>(
   token: string,
@@ -127,21 +165,20 @@ async function tgActorHasCapability(
 
 function tgTabRows(active: TgTab, prefix: "tgp" | "tga", allowed?: Set<TgTab>): TgButton[][] {
   const all: Array<[TgTab, string]> = [
-    ["ov", "📊 Tổng quan"],
-    ["mg", "👥 Quản lí"],
-    ["sv", "🖥️ Nhóm"],
-    ["po", "⚙️ Chính sách"],
-    ["au", "📜 Audit"],
+    ["ov", "🏠 Tổng quan"],
+    ["mg", "👥 Quản trị"],
+    ["sv", "💬 Nhóm chat"],
+    ["po", "⚙️ Cài đặt"],
+    ["au", "📋 Lịch sử"],
     ["bc", "📢 Thông báo"],
-    ["dc", "🔗 Discord"],
   ];
   const visible = all.filter(([key]) => !allowed || allowed.has(key));
-  const buttons = visible.map(([key, label]) => ({
+  const buttons: TgButton[] = visible.map(([key, label]) => ({
     text: key === active ? `• ${label}` : label,
     callback_data: `${prefix}:tab:${key}`,
   }));
   const rows: TgButton[][] = [];
-  for (let i = 0; i < buttons.length; i += 4) rows.push(buttons.slice(i, i + 4));
+  for (let i = 0; i < buttons.length; i += 3) rows.push(buttons.slice(i, i + 3));
   return rows;
 }
 
@@ -165,7 +202,7 @@ async function createTgPanelAction(
 
 function confirmView(prefix: "tgp" | "tga", nonce: string, text: string, confirmLabel = "✅ Xác nhận"): TgRenderedView {
   return {
-    text: `${text}\n\n⏳ Hiệu lực xác nhận: 120 giây.`,
+    text: `${text}\n\n⏳ Xác nhận có hiệu lực trong 2 phút.`,
     replyMarkup: {
       inline_keyboard: [[
         { text: confirmLabel, callback_data: `${prefix}:ac:${nonce}` },
@@ -175,58 +212,75 @@ function confirmView(prefix: "tgp" | "tga", nonce: string, text: string, confirm
   };
 }
 
-// --- 7-TAB OWNER DM PANEL & DELEGATED MANAGER PANEL ---
+function managerAllowedTabs(effective: Set<ManagerCapability>): Set<TgTab> {
+  const tabs = new Set<TgTab>(["ov"]);
+  if (
+    effective.has("view_servers")
+    || effective.has("manage_guild_ai")
+    || effective.has("manage_guild_memory")
+    || effective.has("manage_ai_features")
+    || effective.has("manage_quota_policy")
+  ) tabs.add("sv");
+  if (effective.has("view_audit_logs")) tabs.add("au");
+  if (effective.has("send_announcement")) tabs.add("bc");
+  return tabs;
+}
 
-export async function renderTgOwnerOverview(env: Env): Promise<TgRenderedView> {
+// --- TELEGRAM-ONLY OWNER DM PANEL & DELEGATED MANAGER PANEL ---
+
+export async function renderTgOwnerOverview(env: Env, appOrigin?: string): Promise<TgRenderedView> {
   const today = vietnamDate();
   const cutoff = Date.now() - 48 * 60 * 60_000;
-  const [mgrs, globalRow, ceiling, activeScopes, todayUsage, pendingJobs] = await env.LLM_USAGE_DB.batch([
-    env.LLM_USAGE_DB.prepare("SELECT user_id FROM bot_managers ORDER BY created_at DESC LIMIT 25"),
-    env.LLM_USAGE_DB.prepare("SELECT ai_enabled FROM bot_ai_settings WHERE scope_id = 'global'"),
+  const [mgrs, globalRows, ceiling, activeScopes, todayUsage, pendingJobs] = await env.LLM_USAGE_DB.batch([
+    env.LLM_USAGE_DB.prepare("SELECT user_id FROM bot_managers WHERE user_id LIKE 'tg:%' ORDER BY created_at DESC LIMIT 25"),
+    env.LLM_USAGE_DB.prepare("SELECT scope_id, ai_enabled FROM bot_ai_settings WHERE scope_id IN ('global', 'global_telegram')"),
     env.LLM_USAGE_DB.prepare("SELECT value FROM bot_global_policy WHERE key = 'manager_policy_ceiling'"),
-    env.LLM_USAGE_DB.prepare("SELECT COUNT(DISTINCT guild_id) AS n FROM ai_jobs WHERE created_at >= ?").bind(cutoff),
-    env.LLM_USAGE_DB.prepare("SELECT COALESCE(SUM(request_count), 0) AS n FROM daily_ai_requests WHERE day = ?").bind(today),
-    env.LLM_USAGE_DB.prepare("SELECT COUNT(*) AS n FROM ai_jobs WHERE status != 'completed'"),
+    env.LLM_USAGE_DB.prepare("SELECT COUNT(DISTINCT guild_id) AS n FROM ai_jobs WHERE created_at >= ? AND guild_id LIKE 'tg:-%'").bind(cutoff),
+    env.LLM_USAGE_DB.prepare("SELECT COALESCE(SUM(request_count), 0) AS n FROM daily_ai_requests WHERE day = ? AND guild_id LIKE 'tg:%'").bind(today),
+    env.LLM_USAGE_DB.prepare("SELECT COUNT(*) AS n FROM ai_jobs WHERE status != 'completed' AND guild_id LIKE 'tg:%'"),
   ]);
-  const aiOn = (globalRow.results[0] as { ai_enabled?: number } | undefined)?.ai_enabled !== 0;
-  let ceilingCount: number = MANAGER_CAPABILITIES.length;
+  const gRows = globalRows.results as Array<{ scope_id: string; ai_enabled?: number }>;
+  const masterPaused = gRows.some(r => r.scope_id === "global" && r.ai_enabled === 0);
+  const tgPaused = gRows.some(r => r.scope_id === GLOBAL_TG && r.ai_enabled === 0);
+  const aiOn = !masterPaused && !tgPaused;
+
+  let ceilingCount: number = TELEGRAM_CAPABILITIES.length;
   const rawCeiling = (ceiling.results[0] as { value?: string } | undefined)?.value;
   if (rawCeiling) {
-    try { ceilingCount = sanitizeCapabilities(JSON.parse(rawCeiling)).length; } catch { /* default */ }
+    try { ceilingCount = sanitizeCapabilities(JSON.parse(rawCeiling)).filter(c => TG_CAP_SET.has(c)).length; } catch { /* default */ }
   }
-  const mgrList = mgrs.results as Array<{ user_id: string }>;
-  const tgCount = mgrList.filter(r => r.user_id.startsWith("tg:")).length;
-  const dcCount = mgrList.length - tgCount;
+  const tgCount = mgrs.results.length;
   const activeCount = (activeScopes.results[0] as { n?: number } | undefined)?.n ?? 0;
   const todayCount = (todayUsage.results[0] as { n?: number } | undefined)?.n ?? 0;
   const pendingCount = (pendingJobs.results[0] as { n?: number } | undefined)?.n ?? 0;
 
   const text = [
-    "🎛️ Yuuka · Control Panel (Telegram Owner DM)",
+    "🎛️ Yuuka · Bảng Quản Lý Telegram (Chủ bot)",
     "────────────────────────",
-    `• AI toàn hệ thống: ${aiOn ? "🟢 Đang bật" : "🔴 Đang TẠM DỪNG"}`,
-    `• Người quản lí: ${mgrList.length} (Telegram: ${tgCount} · Discord: ${dcCount})`,
-    `• Trần quyền Manager: ${ceilingCount}/${MANAGER_CAPABILITIES.length} quyền đang mở`,
-    `• Nhóm/Server hoạt động (48h): ${activeCount}`,
-    `• Lượt AI hôm nay (${today}): ${todayCount.toLocaleString("vi-VN")} (mặc định ${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")}/nhóm)`,
-    `• Tác vụ đang chờ/xử lý: ${pendingCount}`,
-    `• Delta Force: dormant (chờ API)`,
+    `• AI trên Telegram: ${aiOn ? "🟢 Đang hoạt động" : "🔴 Đang tạm dừng"}`,
+    `• Quản trị viên Telegram: ${tgCount} người`,
+    `• Giới hạn quyền chung: ${ceilingCount}/${TELEGRAM_CAPABILITIES.length} quyền đang mở`,
+    `• Nhóm Telegram hoạt động (48 giờ): ${activeCount}`,
+    `• Lượt hỏi AI hôm nay (${today}): ${todayCount.toLocaleString("vi-VN")} (mặc định ${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")}/nhóm)`,
+    `• Câu hỏi đang chờ trả lời: ${pendingCount}`,
     "",
-    "Lệnh nhanh Owner DM:",
-    "• /grant <tg_id> · /revoke <tg_id> — Cấp/thu hồi Manager Telegram",
-    "• /setscope <id> <*|scope1,scope2> — Giới hạn phạm vi nhóm",
-    "• /setquota <scope> <1..2000> — Đặt quota riêng cho nhóm",
-    "• /broadcast <all|scope> <nội dung> — Gửi thông báo có xác nhận",
-    "• /ai_control — Tạm dừng/bật lại AI toàn bot · /dashboard — Thống kê 48h",
+    "💡 Bấm nút \"📱 Mở Ứng dụng Quản lý Yuuka\" bên dưới để quản lý trực quan dạng ứng dụng ngay trong Telegram (phân quyền từng quản trị viên, chỉnh từng nhóm, gửi thông báo riêng từng nhóm lẻ...).",
+    "",
+    "Lệnh nhanh trong tin nhắn riêng:",
+    "• /grant <ID> · /revoke <ID> — Thêm hoặc gỡ quản trị viên Telegram",
+    "• /setscope <ID> <* hoặc ID nhóm> — Chọn nhóm quản trị viên được quản lý",
+    "• /setquota <ID nhóm> <1..2000> — Đổi giới hạn lượt hỏi mỗi ngày",
+    "• /broadcast <all|ID nhóm> <nội dung> — Gửi thông báo tới nhóm",
   ].join("\n");
 
   return {
     text,
     replyMarkup: {
       inline_keyboard: [
+        ...webAppRow(appOrigin),
         [
-          { text: aiOn ? "⛔ Tạm dừng AI toàn bot" : "▶️ Bật lại AI toàn bot", callback_data: aiOn ? "tgai:p" : "tgai:r" },
-          { text: "🔄 Làm mới", callback_data: "tgp:tab:ov" },
+          { text: aiOn ? "⏸️ Tạm dừng AI Telegram" : "▶️ Bật lại AI Telegram", callback_data: aiOn ? "tgai:p" : "tgai:r" },
+          { text: "🔄 Tải lại", callback_data: "tgp:tab:ov" },
         ],
         ...tgTabRows("ov", "tgp"),
       ],
@@ -234,31 +288,37 @@ export async function renderTgOwnerOverview(env: Env): Promise<TgRenderedView> {
   };
 }
 
-export async function renderTgManagerOverview(env: Env, tgActorId: string): Promise<TgRenderedView | null> {
+export async function renderTgManagerOverview(env: Env, tgActorId: string, appOrigin?: string): Promise<TgRenderedView | null> {
   const info = await effectiveManagerCapabilities(env.LLM_USAGE_DB, tgManagerKey(tgActorId));
   if (!info) return null;
-  const allowedTabs = managerAllowedTabs(info.effective);
-  const scopesText = info.profile.allowedScopes === "*" ? "Toàn hệ thống (*)" : info.profile.allowedScopes.join(", ");
-  const capLines = [...info.effective].map(c => `✅ ${CAPABILITY_LABELS[c]}`).join("\n") || "(Chưa được mở quyền thao tác; vẫn được DM & miễn quota)";
-  const actionRow: TgButton[] = [{ text: "🔄 Làm mới", callback_data: "tga:tab:ov" }];
-  if (info.effective.has("emergency_pause_global")) {
-    actionRow.unshift({ text: "⛔ Tạm dừng AI khẩn cấp", callback_data: "tgai:p" });
+  const tgEffective = new Set<ManagerCapability>([...info.effective].filter(c => TG_CAP_SET.has(c)));
+  const allowedTabs = managerAllowedTabs(tgEffective);
+  const scopesText = info.profile.allowedScopes === "*"
+    ? "Tất cả nhóm Telegram"
+    : info.profile.allowedScopes.filter(validTgScopeId).map(s => s.slice(3)).join(", ") || "Chưa gán nhóm";
+  const capLines = [...tgEffective].map(c => `✅ ${CAPABILITY_LABELS[c]}`).join("\n")
+    || "(Bạn chưa được mở quyền thao tác; vẫn được nhắn riêng & miễn giới hạn lượt hỏi)";
+  const actionRow: TgButton[] = [{ text: "🔄 Tải lại", callback_data: "tga:tab:ov" }];
+  if (tgEffective.has("emergency_pause_global")) {
+    actionRow.unshift({ text: "⏸️ Dừng khẩn cấp AI Telegram", callback_data: "tgai:p" });
   }
+  const presetLabel = PRESET_LABELS[inferTgPreset(new Set([...info.profile.capabilities].filter(c => TG_CAP_SET.has(c))))];
   return {
     text: [
-      "🛡️ Yuuka · Manager Panel (Telegram DM)",
+      "🛡️ Yuuka · Bảng Quản Trị Viên Telegram",
       "────────────────────────",
-      `• Preset: ${info.profile.preset}`,
-      `• Quyền hiệu lực: ${info.effective.size}/${MANAGER_CAPABILITIES.length}`,
-      `• Phạm vi nhóm: ${scopesText}`,
+      `• Mức quyền: ${presetLabel}`,
+      `• Quyền đang có hiệu lực: ${tgEffective.size}/${TELEGRAM_CAPABILITIES.length}`,
+      `• Nhóm được phân công: ${scopesText}`,
       "",
-      "Quyền được chủ bot cấp:",
+      "Các quyền Chủ bot đã mở cho bạn:",
       capLines,
       "",
-      "Lưu ý: Chỉ chủ bot mới được cấp/thu hồi Manager, chặn nhóm, broadcast toàn hệ thống hoặc bật lại AI toàn bot.",
+      "💡 Bấm nút Ứng dụng bên dưới để thao tác nhanh & trực quan hơn.",
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [
+        ...webAppRow(appOrigin),
         actionRow,
         ...tgTabRows("ov", "tga", allowedTabs),
       ],
@@ -266,55 +326,54 @@ export async function renderTgManagerOverview(env: Env, tgActorId: string): Prom
   };
 }
 
-function managerAllowedTabs(effective: Set<ManagerCapability>): Set<TgTab> {
-  const tabs = new Set<TgTab>(["ov"]);
-  if (effective.has("view_servers") || effective.has("manage_guild_ai") || effective.has("manage_quota_policy")) tabs.add("sv");
-  if (effective.has("view_audit_logs")) tabs.add("au");
-  if (effective.has("send_announcement")) tabs.add("bc");
-  return tabs;
-}
-
 async function renderTgManagersTab(env: Env): Promise<TgRenderedView> {
-  const [mgrRes, ceiling] = await Promise.all([
+  const [mgrRes, ceiling, labels] = await Promise.all([
     env.LLM_USAGE_DB.prepare(
       `SELECT m.user_id, p.preset, p.capabilities, p.allowed_scopes
        FROM bot_managers m
        LEFT JOIN bot_manager_profiles p ON p.user_id = m.user_id
+       WHERE m.user_id LIKE 'tg:%'
        ORDER BY m.created_at DESC, m.user_id LIMIT 16`,
     ).all<{ user_id: string; preset?: string | null; capabilities?: string | null; allowed_scopes?: string | null }>(),
     getManagerPolicyCeiling(env.LLM_USAGE_DB),
+    loadDirectoryLabels(env.LLM_USAGE_DB, "telegram", "manager"),
   ]);
   const rows = mgrRes.results;
+  const tgCeilingCount = TELEGRAM_CAPABILITIES.filter(c => ceiling.has(c)).length;
   const lines = rows.map(r => {
     const preset = (r.preset ?? "moderator") as ManagerPreset;
-    const caps = parseCapabilities(r.capabilities, preset);
+    const caps = new Set([...parseCapabilities(r.capabilities, preset)].filter(c => TG_CAP_SET.has(c)));
     const scopes = parseAllowedScopes(r.allowed_scopes);
-    const tag = r.user_id.startsWith("tg:") ? "TG" : "DC";
-    const sc = scopes === "*" ? "Mọi nhóm" : `${scopes.length} nhóm`;
-    return `• [${tag}] ${r.user_id} · ${preset} (${caps.size}/12 quyền · ${sc})`;
+    const sc = scopes === "*" ? "Tất cả nhóm" : `${scopes.filter(validTgScopeId).length} nhóm`;
+    const name = labels.get(r.user_id)?.displayName;
+    const rawId = r.user_id.slice(3);
+    return `• ${name ? `${name} (${rawId})` : rawId} · ${PRESET_LABELS[inferTgPreset(caps)]} (${caps.size}/${TELEGRAM_CAPABILITIES.length} quyền · ${sc})`;
   });
 
   const mgrButtons: TgButton[][] = [];
   for (let i = 0; i < rows.length; i += 2) {
-    mgrButtons.push(rows.slice(i, i + 2).map(r => ({
-      text: `⚙️ ${r.user_id}`,
-      callback_data: `tgp:mg:${r.user_id}`,
-    })));
+    mgrButtons.push(rows.slice(i, i + 2).map(r => {
+      const name = labels.get(r.user_id)?.displayName;
+      return {
+        text: `👤 ${(name || r.user_id.slice(3)).slice(0, 22)}`,
+        callback_data: `tgp:mg:${r.user_id}`,
+      };
+    }));
   }
 
   return {
     text: [
-      `👥 Quản lí phân quyền Manager (${rows.length})`,
-      `Trần quyền toàn cục đang mở: ${ceiling.size}/${MANAGER_CAPABILITIES.length}`,
+      `👥 Quản trị viên Telegram (${rows.length} người)`,
+      `Giới hạn quyền chung đang mở: ${tgCeilingCount}/${TELEGRAM_CAPABILITIES.length} quyền`,
       "────────────────────────",
-      lines.join("\n") || "Chưa có Manager nào.",
+      lines.join("\n") || "Chưa có quản trị viên Telegram nào.",
       "",
-      "Chọn một Manager bên dưới để bật/tắt từng quyền trong 12 quyền hoặc đổi Preset.",
-      "Cấp mới/thu hồi nhanh: /grant <tg_id> · /revoke <tg_id>",
+      "Chọn một quản trị viên bên dưới để bật/tắt từng quyền chi tiết hoặc chọn mức quyền nhanh.",
+      "Thêm/gỡ nhanh: /grant <ID Telegram> · /revoke <ID Telegram>",
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [
-        [{ text: `🔒 Trần quyền toàn cục (${ceiling.size}/12)`, callback_data: "tgp:cl" }],
+        [{ text: `🔒 Giới hạn quyền chung (${tgCeilingCount}/${TELEGRAM_CAPABILITIES.length})`, callback_data: "tgp:cl" }],
         ...mgrButtons,
         ...tgTabRows("mg", "tgp"),
       ],
@@ -323,43 +382,51 @@ async function renderTgManagersTab(env: Env): Promise<TgRenderedView> {
 }
 
 async function renderTgManagerDetail(env: Env, targetId: string): Promise<TgRenderedView | null> {
-  const [profile, ceiling] = await Promise.all([
+  if (!validTgManagerId(targetId)) return null;
+  const [profile, ceiling, labels] = await Promise.all([
     getManagerProfile(env.LLM_USAGE_DB, targetId),
     getManagerPolicyCeiling(env.LLM_USAGE_DB),
+    loadDirectoryLabels(env.LLM_USAGE_DB, "telegram"),
   ]);
   if (!profile) return null;
+  const tgCaps = new Set([...profile.capabilities].filter(c => TG_CAP_SET.has(c)));
   const capButtons: TgButton[][] = [];
-  for (let i = 0; i < MANAGER_CAPABILITIES.length; i += 2) {
-    const pair = MANAGER_CAPABILITIES.slice(i, i + 2);
+  for (let i = 0; i < TELEGRAM_CAPABILITIES.length; i += 2) {
+    const pair = TELEGRAM_CAPABILITIES.slice(i, i + 2);
     capButtons.push(pair.map((cap, offset) => {
       const idx = i + offset;
-      const on = profile.capabilities.has(cap);
+      const on = tgCaps.has(cap);
       const blocked = !ceiling.has(cap);
       const icon = on ? (blocked ? "⚠️" : "✅") : "⬜";
       return { text: `${icon} ${CAP_SHORT_LABELS[cap]}`, callback_data: `tgp:mc:${targetId}:${idx}` };
     }));
   }
-  const scopesText = profile.allowedScopes === "*" ? "Toàn hệ thống (*)" : profile.allowedScopes.join(", ");
+  const scopesText = profile.allowedScopes === "*"
+    ? "Tất cả nhóm Telegram"
+    : profile.allowedScopes.filter(validTgScopeId).map(s => labels.get(s)?.displayName || s.slice(3)).join(", ") || "Chưa gán nhóm";
+  const label = labels.get(targetId);
+  const titleName = label?.displayName ? `${label.displayName} (${targetId.slice(3)})` : targetId.slice(3);
   return {
     text: [
-      `🛡️ Chi tiết Manager: ${targetId}`,
+      `👤 Phân quyền Quản trị viên: ${titleName}`,
       "────────────────────────",
-      `• Preset: ${profile.preset} (${profile.capabilities.size}/12 quyền)`,
-      `• Phạm vi nhóm: ${scopesText}`,
-      `• Ghi chú: ⚠️ = bị Trần quyền toàn cục tạm khóa`,
+      ...(label?.note ? [`• Ghi chú: ${label.note}`] : []),
+      `• Mức quyền: ${PRESET_LABELS[inferTgPreset(tgCaps)]} (${tgCaps.size}/${TELEGRAM_CAPABILITIES.length} quyền)`,
+      `• Nhóm được quản lý: ${scopesText}`,
+      `• Chú thích: ⚠️ = đang bị khóa ở Giới hạn quyền chung`,
       "",
-      `Đổi phạm vi bằng lệnh: /setscope ${targetId} <* hoặc danh sách ID>`,
+      `Chọn nhóm quản lý nhanh: /setscope ${targetId.slice(3)} <* hoặc ID nhóm>`,
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: "Observer", callback_data: `tgp:mp:${targetId}:o` },
-          { text: "Operator", callback_data: `tgp:mp:${targetId}:p` },
-          { text: "Moderator", callback_data: `tgp:mp:${targetId}:m` },
+          { text: "Chỉ xem", callback_data: `tgp:mp:${targetId}:o` },
+          { text: "Vận hành", callback_data: `tgp:mp:${targetId}:p` },
+          { text: "Điều hành đầy đủ", callback_data: `tgp:mp:${targetId}:m` },
         ],
         ...capButtons,
         [
-          { text: "🗑️ Thu hồi Manager", callback_data: `tgp:mr:${targetId}` },
+          { text: "🗑️ Gỡ quản trị viên", callback_data: `tgp:mr:${targetId}` },
           { text: "◀ Quay lại", callback_data: "tgp:tab:mg" },
         ],
       ],
@@ -369,9 +436,10 @@ async function renderTgManagerDetail(env: Env, targetId: string): Promise<TgRend
 
 async function renderTgCeilingView(env: Env): Promise<TgRenderedView> {
   const ceiling = await getManagerPolicyCeiling(env.LLM_USAGE_DB);
+  const openCount = TELEGRAM_CAPABILITIES.filter(c => ceiling.has(c)).length;
   const rows: TgButton[][] = [];
-  for (let i = 0; i < MANAGER_CAPABILITIES.length; i += 2) {
-    const pair = MANAGER_CAPABILITIES.slice(i, i + 2);
+  for (let i = 0; i < TELEGRAM_CAPABILITIES.length; i += 2) {
+    const pair = TELEGRAM_CAPABILITIES.slice(i, i + 2);
     rows.push(pair.map((cap, offset) => {
       const idx = i + offset;
       const open = ceiling.has(cap);
@@ -380,15 +448,15 @@ async function renderTgCeilingView(env: Env): Promise<TgRenderedView> {
   }
   return {
     text: [
-      `🔒 Trần quyền toàn cục Manager (${ceiling.size}/${MANAGER_CAPABILITIES.length} mở)`,
+      `🔒 Giới hạn quyền chung cho mọi Quản trị viên (${openCount}/${TELEGRAM_CAPABILITIES.length} mở)`,
       "────────────────────────",
-      "Khóa một quyền ở đây sẽ vô hiệu ngay lập tức quyền đó trên TẤT CẢ Manager (Chủ bot không bị ảnh hưởng).",
-      "Bấm từng quyền bên dưới để bật/tắt (có xác nhận 120s):",
+      "Khóa một quyền ở đây sẽ tạm tắt ngay quyền đó trên TẤT CẢ quản trị viên Telegram (Chủ bot không bị ảnh hưởng).",
+      "Bấm vào từng mục bên dưới để mở hoặc khóa:",
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [
         ...rows,
-        [{ text: "◀ Quay lại Quản lí", callback_data: "tgp:tab:mg" }],
+        [{ text: "◀ Quay lại Quản trị", callback_data: "tgp:tab:mg" }],
       ],
     },
   };
@@ -396,26 +464,31 @@ async function renderTgCeilingView(env: Env): Promise<TgRenderedView> {
 
 async function renderTgServersTab(
   env: Env,
-  options: { filter?: "a" | "d" | "t" | "p"; page?: number; prefix: "tgp" | "tga"; allowedScopes?: "*" | string[]; allowedTabs?: Set<TgTab> },
+  options: { filter?: "a" | "o" | "p"; page?: number; prefix: "tgp" | "tga"; allowedScopes?: "*" | string[]; allowedTabs?: Set<TgTab> },
 ): Promise<TgRenderedView> {
   const filter = options.filter ?? "a";
   const page = Math.max(0, options.page ?? 0);
   const cutoff = Date.now() - 48 * 60 * 60_000;
   const today = vietnamDate();
-  const [settingsRes, activeRes, usageRes] = await env.LLM_USAGE_DB.batch([
-    env.LLM_USAGE_DB.prepare(
-      "SELECT scope_id, ai_enabled, memory_enabled, shared_context_mode, daily_quota_override, blocked FROM bot_ai_settings WHERE scope_id != 'global'",
-    ),
-    env.LLM_USAGE_DB.prepare(
-      "SELECT guild_id, COUNT(*) AS jobs FROM ai_jobs WHERE created_at >= ? AND guild_id NOT LIKE 'dm:%' AND guild_id NOT LIKE 'tg:dm:%' GROUP BY guild_id",
-    ).bind(cutoff),
-    env.LLM_USAGE_DB.prepare("SELECT guild_id, request_count FROM daily_ai_requests WHERE day = ?").bind(today),
+  const [labels, batchRes] = await Promise.all([
+    loadDirectoryLabels(env.LLM_USAGE_DB, "telegram", "scope"),
+    env.LLM_USAGE_DB.batch([
+      env.LLM_USAGE_DB.prepare(
+        "SELECT scope_id, ai_enabled, memory_enabled, shared_context_mode, daily_quota_override, blocked FROM bot_ai_settings WHERE scope_id LIKE 'tg:-%'",
+      ),
+      env.LLM_USAGE_DB.prepare(
+        "SELECT guild_id, COUNT(*) AS jobs FROM ai_jobs WHERE created_at >= ? AND guild_id LIKE 'tg:-%' GROUP BY guild_id",
+      ).bind(cutoff),
+      env.LLM_USAGE_DB.prepare("SELECT guild_id, request_count FROM daily_ai_requests WHERE day = ? AND guild_id LIKE 'tg:-%'").bind(today),
+    ]),
   ]);
-  const map = new Map<string, { scope: string; ai: boolean; blocked: boolean; shared: boolean; quota: number; used: number; jobs: number }>();
+  const [settingsRes, activeRes, usageRes] = batchRes;
+  const map = new Map<string, { scope: string; name: string; ai: boolean; blocked: boolean; shared: boolean; quota: number; used: number; jobs: number }>();
   for (const r of settingsRes.results as Array<{ scope_id: string; ai_enabled: number; shared_context_mode?: string; daily_quota_override?: number | null; blocked?: number }>) {
-    if (!validScopeId(r.scope_id)) continue;
+    if (!validTgScopeId(r.scope_id)) continue;
     map.set(r.scope_id, {
       scope: r.scope_id,
+      name: labels.get(r.scope_id)?.displayName || r.scope_id.slice(3),
       ai: r.ai_enabled === 1,
       blocked: r.blocked === 1,
       shared: r.shared_context_mode === "reply_and_thread",
@@ -425,8 +498,17 @@ async function renderTgServersTab(
     });
   }
   for (const r of activeRes.results as Array<{ guild_id: string; jobs: number }>) {
-    if (!validScopeId(r.guild_id)) continue;
-    const item = map.get(r.guild_id) ?? { scope: r.guild_id, ai: true, blocked: false, shared: false, quota: DAILY_REQUEST_LIMIT, used: 0, jobs: 0 };
+    if (!validTgScopeId(r.guild_id)) continue;
+    const item = map.get(r.guild_id) ?? {
+      scope: r.guild_id,
+      name: labels.get(r.guild_id)?.displayName || r.guild_id.slice(3),
+      ai: true,
+      blocked: false,
+      shared: false,
+      quota: DAILY_REQUEST_LIMIT,
+      used: 0,
+      jobs: 0,
+    };
     item.jobs = r.jobs;
     map.set(r.guild_id, item);
   }
@@ -434,12 +516,26 @@ async function renderTgServersTab(
     const item = map.get(r.guild_id);
     if (item) item.used = r.request_count;
   }
+  for (const [scopeId, lbl] of labels) {
+    if (validTgScopeId(scopeId) && !map.has(scopeId)) {
+      map.set(scopeId, {
+        scope: scopeId,
+        name: lbl.displayName || scopeId.slice(3),
+        ai: true,
+        blocked: false,
+        shared: false,
+        quota: DAILY_REQUEST_LIMIT,
+        used: 0,
+        jobs: 0,
+      });
+    }
+  }
+
   let list = [...map.values()];
   if (options.allowedScopes && options.allowedScopes !== "*") {
-    list = list.filter(x => options.allowedScopes === "*" || options.allowedScopes!.includes(x.scope));
+    list = list.filter(x => scopeAllowed(options.allowedScopes!, x.scope));
   }
-  if (filter === "d") list = list.filter(x => !x.scope.startsWith("tg:"));
-  if (filter === "t") list = list.filter(x => x.scope.startsWith("tg:"));
+  if (filter === "o") list = list.filter(x => x.ai && !x.blocked);
   if (filter === "p") list = list.filter(x => !x.ai || x.blocked);
   list.sort((a, b) => b.jobs - a.jobs || a.scope.localeCompare(b.scope));
 
@@ -450,31 +546,29 @@ async function renderTgServersTab(
 
   const lines = slice.map(x => {
     const icon = x.blocked ? "⛔" : x.ai ? "🟢" : "⏸️";
-    const kind = x.scope.startsWith("tg:") ? "TG" : "DC";
-    return `${icon} [${kind}] ${x.scope} · ${x.used}/${x.quota} · ${x.shared ? "Shared" : "1-1"} · ${x.jobs} jobs/48h`;
+    return `${icon} ${x.name} · ${x.used}/${x.quota.toLocaleString("vi-VN")} lượt · ${x.shared ? "Nhiều người" : "1-1"} · ${x.jobs} tin/48h`;
   });
 
   const itemRows: TgButton[][] = [];
   for (let i = 0; i < slice.length; i += 2) {
     itemRows.push(slice.slice(i, i + 2).map(x => ({
-      text: `⚙️ ${x.scope}`,
+      text: `💬 ${x.name.slice(0, 22)}`,
       callback_data: `${options.prefix}:sv:${x.scope}`,
     })));
   }
 
   return {
     text: [
-      `🖥️ Danh sách Nhóm & Server (${list.length}) · Trang ${curPage + 1}/${totalPages}`,
+      `💬 Danh sách Nhóm Telegram (${list.length} nhóm) · Trang ${curPage + 1}/${totalPages}`,
       "────────────────────────",
-      lines.join("\n") || "Chưa có nhóm/server nào khớp bộ lọc.",
+      lines.join("\n") || "Chưa có nhóm Telegram nào khớp bộ lọc.",
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [
         [
           { text: filter === "a" ? "• Tất cả" : "Tất cả", callback_data: `${options.prefix}:sf:a:0` },
-          { text: filter === "t" ? "• Telegram" : "Telegram", callback_data: `${options.prefix}:sf:t:0` },
-          { text: filter === "d" ? "• Discord" : "Discord", callback_data: `${options.prefix}:sf:d:0` },
-          { text: filter === "p" ? "• Dừng/Chặn" : "Dừng/Chặn", callback_data: `${options.prefix}:sf:p:0` },
+          { text: filter === "o" ? "• Đang bật" : "Đang bật", callback_data: `${options.prefix}:sf:o:0` },
+          { text: filter === "p" ? "• Tắt/Chặn" : "Tắt/Chặn", callback_data: `${options.prefix}:sf:p:0` },
         ],
         ...itemRows,
         [
@@ -490,42 +584,58 @@ async function renderTgServersTab(
 async function renderTgServerDetail(
   env: Env,
   scopeId: string,
-  opts: { owner: boolean; canAi: boolean; canQuota: boolean; prefix: "tgp" | "tga"; allowedTabs?: Set<TgTab> },
+  opts: { owner: boolean; canAi: boolean; canMemory: boolean; canFeatures: boolean; canQuota: boolean; prefix: "tgp" | "tga"; allowedTabs?: Set<TgTab> },
 ): Promise<TgRenderedView> {
   const today = vietnamDate();
-  const [rowRes, usageRes] = await env.LLM_USAGE_DB.batch([
-    env.LLM_USAGE_DB.prepare("SELECT * FROM bot_ai_settings WHERE scope_id = ?").bind(scopeId),
-    env.LLM_USAGE_DB.prepare("SELECT request_count FROM daily_ai_requests WHERE guild_id = ? AND day = ?").bind(scopeId, today),
+  const [labels, batchRes] = await Promise.all([
+    loadDirectoryLabels(env.LLM_USAGE_DB, "telegram", "scope"),
+    env.LLM_USAGE_DB.batch([
+      env.LLM_USAGE_DB.prepare("SELECT * FROM bot_ai_settings WHERE scope_id = ?").bind(scopeId),
+      env.LLM_USAGE_DB.prepare("SELECT request_count FROM daily_ai_requests WHERE guild_id = ? AND day = ?").bind(scopeId, today),
+    ]),
   ]);
+  const [rowRes, usageRes] = batchRes;
   const row = rowRes.results[0] as {
     ai_enabled?: number; memory_enabled?: number; shared_context_mode?: string;
     vision_enabled?: number; code_file_enabled?: number; daily_quota_override?: number | null; blocked?: number;
   } | undefined;
   const aiOn = row ? row.ai_enabled === 1 : true;
+  const memOn = row?.memory_enabled === 1;
+  const sharedOn = row?.shared_context_mode === "reply_and_thread";
+  const visionOn = row?.vision_enabled !== 0;
+  const codeOn = row?.code_file_enabled !== 0;
   const blocked = row?.blocked === 1;
   const quota = typeof row?.daily_quota_override === "number" ? row.daily_quota_override : DAILY_REQUEST_LIMIT;
   const used = (usageRes.results[0] as { request_count?: number } | undefined)?.request_count ?? 0;
+  const lbl = labels.get(scopeId);
+  const titleName = lbl?.displayName ? `${lbl.displayName} (${scopeId.slice(3)})` : scopeId.slice(3);
 
-  const buttons: TgButton[] = [];
-  if (opts.canAi) {
-    buttons.push({ text: aiOn ? "⏸️ Tắt AI nhóm" : "▶️ Bật AI nhóm", callback_data: `${opts.prefix}:sa:${scopeId}` });
+  const row1: TgButton[] = [];
+  if (opts.canAi) row1.push({ text: aiOn ? "⏸️ Tắt AI nhóm" : "▶️ Bật AI nhóm", callback_data: `${opts.prefix}:sa:${scopeId}` });
+  if (opts.owner) row1.push({ text: blocked ? "🔓 Bỏ chặn nhóm" : "⛔ Chặn nhóm", callback_data: `tgp:sb:${scopeId}` });
+
+  const row2: TgButton[] = [];
+  if (opts.canMemory) {
+    row2.push({ text: memOn ? "🧠 Tắt trí nhớ" : "🧠 Bật trí nhớ", callback_data: `${opts.prefix}:sm:${scopeId}` });
+    row2.push({ text: sharedOn ? "👥 Tắt nhiều người" : "👥 Bật nhiều người", callback_data: `${opts.prefix}:sh:${scopeId}` });
   }
-  if (opts.owner) {
-    buttons.push({ text: blocked ? "🔓 Bỏ chặn nhóm" : "⛔ Chặn nhóm", callback_data: `tgp:sb:${scopeId}` });
-  }
+
   return {
     text: [
-      `🖥️ Chi tiết nhóm: ${scopeId}`,
+      `💬 Chi tiết nhóm Telegram: ${titleName}`,
       "────────────────────────",
-      `• AI: ${aiOn ? "🟢 Bật" : "⏸️ Tắt"} · Chặn: ${blocked ? "⛔ Bị chặn" : "Không"}`,
-      `• Memory: ${row?.memory_enabled === 1 ? "Bật" : "Tắt"} · Ngữ cảnh chung: ${row?.shared_context_mode === "reply_and_thread" ? "Bật (Reply & Topic)" : "Tắt (1-1)"}`,
-      `• Vision (ảnh): ${row?.vision_enabled === 0 ? "Tắt" : "Bật"} · File Code: ${row?.code_file_enabled === 0 ? "Tắt" : "Bật"}`,
-      `• Quota hôm nay: ${used}/${quota.toLocaleString("vi-VN")}`,
-      ...(opts.canQuota ? ["", `Đổi quota nhanh: /setquota ${scopeId} <1..${DAILY_REQUEST_LIMIT}>`] : []),
+      ...(lbl?.note ? [`• Ghi chú: ${lbl.note}`] : []),
+      `• Trả lời AI: ${aiOn ? "🟢 Đang bật" : "⏸️ Đang tắt"} · Chặn: ${blocked ? "⛔ Đã chặn" : "Không"}`,
+      `• Trí nhớ 24 giờ: ${memOn ? "Đang bật" : "Đang tắt"} · Hiểu nhiều người chat: ${sharedOn ? "Đang bật" : "Chỉ 1-1"}`,
+      `• Đọc hình ảnh: ${visionOn ? "Đang bật" : "Đang tắt"} · Tự gửi tệp code: ${codeOn ? "Đang bật" : "Đang tắt"}`,
+      `• Lượt hỏi hôm nay: ${used}/${quota.toLocaleString("vi-VN")}`,
+      ...(opts.canQuota ? ["", `Đổi hạn mức nhanh: /setquota ${scopeId.slice(3)} <1..${DAILY_REQUEST_LIMIT}>`] : []),
+      `Gửi thông báo riêng nhóm này: /broadcast ${scopeId.slice(3)} <nội dung>`,
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [
-        ...(buttons.length ? [buttons] : []),
+        ...(row1.length ? [row1] : []),
+        ...(row2.length ? [row2] : []),
         [{ text: "◀ Danh sách nhóm", callback_data: `${opts.prefix}:tab:sv` }],
         ...tgTabRows("sv", opts.prefix, opts.allowedTabs),
       ],
@@ -538,29 +648,30 @@ async function renderTgPolicyTab(env: Env): Promise<TgRenderedView> {
     getGlobalDefaults(env.LLM_USAGE_DB),
     getManagerPolicyCeiling(env.LLM_USAGE_DB),
     env.LLM_USAGE_DB.prepare(
-      "SELECT COUNT(*) AS count FROM ai_jobs WHERE status IN ('generating','delivering') AND lease_until > 0 AND lease_until < ?",
+      "SELECT COUNT(*) AS count FROM ai_jobs WHERE guild_id LIKE 'tg:%' AND status IN ('generating','delivering') AND lease_until > 0 AND lease_until < ?",
     ).bind(Date.now()).first<{ count: number }>(),
   ]);
+  const openCount = TELEGRAM_CAPABILITIES.filter(c => ceiling.has(c)).length;
   return {
     text: [
-      "⚙️ Chính sách & Mặc định toàn cục (Owner)",
+      "⚙️ Cài đặt chung Telegram (Chủ bot)",
       "────────────────────────",
-      `• Mặc định Shared Context: ${defaults.sharedContextMode === "reply_and_thread" ? "Bật (Reply & Thread/Topic)" : "Tắt (1-1)"}`,
-      `• Mặc định Vision (ảnh): ${defaults.visionEnabled ? "Bật" : "Tắt"}`,
-      `• Mặc định Code-as-File: ${defaults.codeFileEnabled ? "Bật" : "Tắt"}`,
-      `• Trần quyền Manager: ${ceiling.size}/${MANAGER_CAPABILITIES.length} quyền đang mở`,
-      `• Job kẹt quá lease: ${stuck?.count ?? 0}`,
+      `• Mặc định hiểu nhiều người chat: ${defaults.sharedContextMode === "reply_and_thread" ? "Đang bật" : "Đang tắt (1-1)"}`,
+      `• Mặc định đọc hình ảnh: ${defaults.visionEnabled ? "Đang bật" : "Đang tắt"}`,
+      `• Mặc định gửi code dài thành tệp: ${defaults.codeFileEnabled ? "Đang bật" : "Đang tắt"}`,
+      `• Giới hạn quyền chung: ${openCount}/${TELEGRAM_CAPABILITIES.length} quyền đang mở`,
+      `• Câu hỏi đang bị kẹt trên Telegram: ${stuck?.count ?? 0}`,
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: "Đổi Shared Context", callback_data: "tgp:pt:s" },
-          { text: "Đổi Vision", callback_data: "tgp:pt:v" },
-          { text: "Đổi File Code", callback_data: "tgp:pt:c" },
+          { text: "Đổi Nhiều người chat", callback_data: "tgp:pt:s" },
+          { text: "Đổi Đọc ảnh", callback_data: "tgp:pt:v" },
+          { text: "Đổi Tệp code", callback_data: "tgp:pt:c" },
         ],
         [
-          { text: "🔒 Trần quyền Manager", callback_data: "tgp:cl" },
-          { text: "🧹 Dọn job kẹt", callback_data: "tgp:st" },
+          { text: "🔒 Giới hạn quyền chung", callback_data: "tgp:cl" },
+          { text: "🧹 Gỡ câu hỏi kẹt", callback_data: "tgp:st" },
         ],
         ...tgTabRows("po", "tgp"),
       ],
@@ -575,44 +686,52 @@ async function renderTgAuditTab(
   const page = Math.max(0, opts.page ?? 0);
   const pageSize = 8;
   const dayAgo = Date.now() - 24 * 60 * 60_000;
-  const [auditRes, errRes] = await env.LLM_USAGE_DB.batch([
-    env.LLM_USAGE_DB.prepare(
-      `SELECT actor_id, action, target_id, detail, created_at FROM (
-         SELECT actor_id, action, target_id, '' AS detail, created_at FROM bot_admin_audit
-         UNION ALL
-         SELECT actor_id, action, target_id, detail, created_at FROM bot_panel_audit
-         UNION ALL
-         SELECT actor_id, 'settings_v' || version AS action, scope_id AS target_id, '' AS detail, created_at FROM bot_settings_audit
-         UNION ALL
-         SELECT actor_id, action, guild_id AS target_id, status AS detail, created_at FROM bot_guild_audit
-       ) ORDER BY created_at DESC LIMIT ? OFFSET ?`,
-    ).bind(pageSize + 1, page * pageSize),
-    env.LLM_USAGE_DB.prepare(
-      "SELECT outcome, COUNT(*) AS n FROM ai_jobs WHERE created_at >= ? AND outcome IS NOT NULL AND outcome != 'answered' GROUP BY outcome ORDER BY n DESC LIMIT 6",
-    ).bind(dayAgo),
+  const [labels, batchRes] = await Promise.all([
+    loadDirectoryLabels(env.LLM_USAGE_DB, "telegram"),
+    env.LLM_USAGE_DB.batch([
+      env.LLM_USAGE_DB.prepare(
+        `SELECT actor_id, action, target_id, detail, created_at FROM (
+           SELECT actor_id, action, target_id, '' AS detail, created_at FROM bot_admin_audit
+           UNION ALL
+           SELECT actor_id, action, target_id, detail, created_at FROM bot_panel_audit
+           UNION ALL
+           SELECT actor_id, 'settings_v' || version AS action, scope_id AS target_id, '' AS detail, created_at FROM bot_settings_audit
+           UNION ALL
+           SELECT actor_id, action, guild_id AS target_id, status AS detail, created_at FROM bot_guild_audit
+         )
+         WHERE actor_id LIKE 'tg:%' OR target_id LIKE 'tg:%' OR target_id = 'global_telegram'
+         ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      ).bind(pageSize + 1, page * pageSize),
+      env.LLM_USAGE_DB.prepare(
+        "SELECT outcome, COUNT(*) AS n FROM ai_jobs WHERE created_at >= ? AND guild_id LIKE 'tg:%' AND outcome IS NOT NULL AND outcome != 'answered' GROUP BY outcome ORDER BY n DESC LIMIT 6",
+      ).bind(dayAgo),
+    ]),
   ]);
+  const [auditRes, errRes] = batchRes;
   const rows = auditRes.results as Array<{ actor_id: string; action: string; target_id: string; detail: string; created_at: number }>;
   const hasNext = rows.length > pageSize;
   const visible = rows.slice(0, pageSize).filter(r => opts.includeOwnerAudit || !["grant_manager", "revoke_manager", "update_ceiling"].includes(r.action));
   const lines = visible.map(r => {
     const ts = new Date(r.created_at).toISOString().slice(5, 16).replace("T", " ");
-    return `• ${ts} · ${r.actor_id} → ${r.action} (${r.target_id})${r.detail ? ` [${r.detail.slice(0, 30)}]` : ""}`;
+    const actorLbl = labels.get(r.actor_id)?.displayName || r.actor_id.replace(/^tg:/, "ID ");
+    const targetLbl = r.target_id === GLOBAL_TG ? "Toàn Telegram" : (labels.get(r.target_id)?.displayName || r.target_id.replace(/^tg:/, ""));
+    return `• ${ts} · ${actorLbl}: ${translateAuditAction(r.action)} (${targetLbl})${r.detail ? ` [${r.detail.slice(0, 28)}]` : ""}`;
   });
-  const errs = (errRes.results as Array<{ outcome: string; n: number }>).map(e => `${e.outcome}: ${e.n}`).join(" · ") || "Không có lỗi 24h qua.";
+  const errs = (errRes.results as Array<{ outcome: string; n: number }>).map(e => `${translateOutcome(e.outcome)}: ${e.n}`).join(" · ") || "Không có sự cố trong 24 giờ qua.";
 
   return {
     text: [
-      `📜 Nhật ký Audit & Lỗi (metadata-only) · Trang ${page + 1}`,
+      `📋 Lịch sử thao tác Telegram · Trang ${page + 1}`,
       "────────────────────────",
-      lines.join("\n") || "Chưa có bản ghi audit nào.",
+      lines.join("\n") || "Chưa có lịch sử thao tác nào trên Telegram.",
       "",
-      `Lỗi/dừng 24h: ${errs}`,
+      `Sự cố 24 giờ qua: ${errs}`,
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [
         [
           { text: "◀ Trước", callback_data: `${opts.prefix}:au:${Math.max(0, page - 1)}` },
-          { text: "🔄 Làm mới", callback_data: `${opts.prefix}:au:${page}` },
+          { text: "🔄 Tải lại", callback_data: `${opts.prefix}:au:${page}` },
           ...(hasNext ? [{ text: "Sau ▶", callback_data: `${opts.prefix}:au:${page + 1}` }] : []),
         ],
         ...tgTabRows("au", opts.prefix, opts.allowedTabs),
@@ -621,51 +740,24 @@ async function renderTgAuditTab(
   };
 }
 
-function renderTgBroadcastTab(owner: boolean, prefix: "tgp" | "tga", allowedTabs?: Set<TgTab>): TgRenderedView {
+function renderTgBroadcastTab(owner: boolean, prefix: "tgp" | "tga", allowedTabs?: Set<TgTab>, appOrigin?: string): TgRenderedView {
   return {
     text: [
-      "📢 Thông báo hệ thống (Broadcast)",
+      "📢 Gửi Thông Báo Tới Nhóm Telegram",
       "────────────────────────",
+      "💡 Cách dễ nhất: mở Ứng dụng Quản lý bên dưới → mục Thông báo để tích chọn 1 nhóm lẻ, nhiều nhóm cùng lúc hoặc tất cả nhóm, kèm mẫu tiêu đề & xem trước trực tiếp.",
+      "",
+      "Hoặc dùng lệnh nhanh tại đây:",
       owner
-        ? "• Cú pháp Owner: /broadcast all <nội dung> (gửi tất cả nhóm hoạt động 48h) hoặc /broadcast <scope_id> <nội dung>."
-        : "• Cú pháp Manager: /broadcast <scope_id> <nội dung> (chỉ 1 nhóm trong phạm vi được cấp; không hỗ trợ 'all').",
-      "• Mọi thông báo đều qua màn hình xem trước + xác nhận 120s, tắt preview link & không ping @everyone.",
-      "• Ví dụ scope: tg:-1001234567890 (nhóm Telegram) hoặc 123456789012345678 (server Discord).",
+        ? "• /broadcast all <nội dung> — Gửi tới tất cả nhóm Telegram hoạt động 48 giờ qua."
+        : "• Bạn chỉ gửi được tới các nhóm Telegram nằm trong phạm vi Chủ bot giao.",
+      "• /broadcast <ID nhóm> <nội dung> — Gửi tới đúng 1 nhóm lẻ (ví dụ: /broadcast -1001234567890 Bảo trì lúc 22h).",
     ].join("\n"),
     replyMarkup: {
-      inline_keyboard: tgTabRows("bc", prefix, allowedTabs),
-    },
-  };
-}
-
-async function renderTgDiscordBridgeTab(env: Env): Promise<TgRenderedView> {
-  const cutoff = Date.now() - 48 * 60 * 60_000;
-  const [dcMgrs, dcGuilds] = await env.LLM_USAGE_DB.batch([
-    env.LLM_USAGE_DB.prepare(
-      `SELECT m.user_id, p.preset FROM bot_managers m
-       LEFT JOIN bot_manager_profiles p ON p.user_id = m.user_id
-       WHERE m.user_id NOT LIKE 'tg:%' ORDER BY m.created_at DESC LIMIT 15`,
-    ),
-    env.LLM_USAGE_DB.prepare(
-      "SELECT DISTINCT guild_id FROM ai_jobs WHERE created_at >= ? AND guild_id NOT LIKE 'tg:%' AND guild_id NOT LIKE 'dm:%' LIMIT 15",
-    ).bind(cutoff),
-  ]);
-  const mgrList = (dcMgrs.results as Array<{ user_id: string; preset?: string | null }>).map(m => `• ${m.user_id} (${m.preset ?? "moderator"})`).join("\n") || "Chưa có Manager Discord.";
-  const guildList = (dcGuilds.results as Array<{ guild_id: string }>).map(g => `• ${g.guild_id}`).join("\n") || "Chưa có server Discord hoạt động 48h.";
-  return {
-    text: [
-      "🔗 Discord Bridge (quản lí chung trên cùng D1)",
-      "────────────────────────",
-      `• Discord Bot Token: ${env.DISCORD_BOT_TOKEN ? "✅ Đã cấu hình" : "⚠️ Chưa cấu hình"}`,
-      "",
-      "Manager Discord:",
-      mgrList,
-      "",
-      "Server Discord hoạt động 48h:",
-      guildList,
-    ].join("\n"),
-    replyMarkup: {
-      inline_keyboard: tgTabRows("dc", "tgp"),
+      inline_keyboard: [
+        ...webAppRow(appOrigin),
+        ...tgTabRows("bc", prefix, allowedTabs),
+      ],
     },
   };
 }
@@ -699,77 +791,87 @@ async function executeTgPanelAction(
   ).bind(actorKey, action, target, detail.slice(0, 120), now).run();
 
   if (pending.action === "update_manager_perms") {
-    if (!owner) return { text: "Chỉ chủ bot được sửa quyền Manager." };
+    if (!owner) return { text: "Chỉ Chủ bot mới được sửa quyền quản trị viên." };
+    if (!validTgManagerId(pending.target_id)) return { text: "Chỉ sửa được quản trị viên Telegram tại đây." };
     const existing = await getManagerProfile(env.LLM_USAGE_DB, pending.target_id);
-    if (!existing) return { text: `Manager ${pending.target_id} không còn tồn tại.` };
-    const caps = sanitizeCapabilities(data.capabilities);
-    const preset = inferPreset(new Set(caps));
-    const scopes = data.allowedScopes !== undefined ? sanitizeAllowedScopes(data.allowedScopes) : existing.allowedScopes;
+    if (!existing) return { text: `Quản trị viên ${pending.target_id.slice(3)} không còn trong danh sách.` };
+    const caps = sanitizeCapabilities(data.capabilities).filter(c => TG_CAP_SET.has(c));
+    const preset = inferTgPreset(new Set(caps));
+    const scopes = data.allowedScopes !== undefined
+      ? (data.allowedScopes === "*" ? "*" : (Array.isArray(data.allowedScopes) ? data.allowedScopes.filter((s): s is string => typeof s === "string" && validTgScopeId(s)) : "*"))
+      : existing.allowedScopes;
+    const cleanScopes = scopes === "*" || scopes.length ? scopes : "*";
     await env.LLM_USAGE_DB.prepare(
       `INSERT INTO bot_manager_profiles(user_id, preset, capabilities, allowed_scopes, updated_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET preset = excluded.preset, capabilities = excluded.capabilities, allowed_scopes = excluded.allowed_scopes, updated_at = excluded.updated_at`,
-    ).bind(pending.target_id, preset, JSON.stringify(caps), serializeAllowedScopes(scopes), now).run();
-    await audit("update_manager_perms", pending.target_id, `${preset}:${caps.length}`);
+    ).bind(pending.target_id, preset, JSON.stringify(caps), serializeAllowedScopes(cleanScopes), now).run();
+    await audit("update_manager_perms", pending.target_id, `${PRESET_LABELS[preset]} (${caps.length}/${TELEGRAM_CAPABILITIES.length})`);
     const detail = await renderTgManagerDetail(env, pending.target_id);
     return detail
-      ? { ...detail, text: `✅ Đã cập nhật phân quyền cho ${pending.target_id} (${preset}, ${caps.length}/12 quyền).\n\n${detail.text}` }
-      : { text: `✅ Đã cập nhật phân quyền cho ${pending.target_id}.` };
+      ? { ...detail, text: `✅ Đã cập nhật quyền cho ${pending.target_id.slice(3)} (${PRESET_LABELS[preset]} · ${caps.length}/${TELEGRAM_CAPABILITIES.length} quyền).\n\n${detail.text}` }
+      : { text: `✅ Đã cập nhật quyền cho ${pending.target_id.slice(3)}.` };
   }
 
   if (pending.action === "revoke_manager") {
-    if (!owner) return { text: "Chỉ chủ bot được thu hồi Manager." };
+    if (!owner) return { text: "Chỉ Chủ bot mới được gỡ quản trị viên." };
+    if (!validTgManagerId(pending.target_id)) return { text: "Chỉ gỡ được quản trị viên Telegram tại đây." };
     await env.LLM_USAGE_DB.batch([
       env.LLM_USAGE_DB.prepare("DELETE FROM bot_managers WHERE user_id = ?").bind(pending.target_id),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_manager_profiles WHERE user_id = ?").bind(pending.target_id),
       env.LLM_USAGE_DB.prepare("INSERT INTO bot_admin_audit(actor_id, action, target_id, created_at) VALUES (?, 'revoke_manager', ?, ?)")
         .bind(actorKey, pending.target_id, now),
     ]);
     const tab = await renderTgManagersTab(env);
-    return { ...tab, text: `✅ Đã thu hồi quyền Manager cho ${pending.target_id}.\n\n${tab.text}` };
+    return { ...tab, text: `✅ Đã gỡ quyền quản trị viên của ${pending.target_id.slice(3)}.\n\n${tab.text}` };
   }
 
   if (pending.action === "update_ceiling") {
-    if (!owner) return { text: "Chỉ chủ bot được sửa trần quyền Manager." };
-    const caps = sanitizeCapabilities(data.capabilities);
+    if (!owner) return { text: "Chỉ Chủ bot mới được sửa giới hạn quyền chung." };
+    const tgCaps = sanitizeCapabilities(data.capabilities).filter(c => TG_CAP_SET.has(c));
+    const curCeiling = await getManagerPolicyCeiling(env.LLM_USAGE_DB);
+    const combined: ManagerCapability[] = [...tgCaps];
+    if (curCeiling.has("use_automod")) combined.push("use_automod");
     await env.LLM_USAGE_DB.prepare(
       `INSERT INTO bot_global_policy(key, value, updated_by, updated_at) VALUES ('manager_policy_ceiling', ?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-    ).bind(JSON.stringify(caps), actorKey, now).run();
-    await audit("update_ceiling", "global", `${caps.length}/12`);
+    ).bind(JSON.stringify(combined), actorKey, now).run();
+    await audit("update_ceiling", GLOBAL_TG, `${tgCaps.length}/${TELEGRAM_CAPABILITIES.length} mở`);
     const view = await renderTgCeilingView(env);
-    return { ...view, text: `✅ Đã cập nhật trần quyền toàn cục (${caps.length}/12 mở).\n\n${view.text}` };
+    return { ...view, text: `✅ Đã cập nhật giới hạn quyền chung (${tgCaps.length}/${TELEGRAM_CAPABILITIES.length} quyền đang mở).\n\n${view.text}` };
   }
 
   if (pending.action === "update_global_default") {
-    if (!owner) return { text: "Chỉ chủ bot được sửa mặc định toàn cục." };
+    if (!owner) return { text: "Chỉ Chủ bot mới được sửa cài đặt mặc định." };
     const key = String(data.key ?? "");
     const value = String(data.value ?? "");
     if (!["default_shared_context_mode", "default_vision_enabled", "default_code_file_enabled"].includes(key)) {
-      return { text: "Chính sách không hợp lệ." };
+      return { text: "Cài đặt không hợp lệ." };
     }
     await env.LLM_USAGE_DB.prepare(
       `INSERT INTO bot_global_policy(key, value, updated_by, updated_at) VALUES (?, ?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
     ).bind(key, value, actorKey, now).run();
-    await audit("update_global_default", key, value);
+    await audit("update_global_default", GLOBAL_TG, `${key}=${value}`);
     const view = await renderTgPolicyTab(env);
-    return { ...view, text: `✅ Đã cập nhật ${key} = ${value}.\n\n${view.text}` };
+    return { ...view, text: `✅ Đã lưu cài đặt mặc định mới.\n\n${view.text}` };
   }
 
   if (pending.action === "cleanup_stuck") {
-    if (!owner) return { text: "Chỉ chủ bot được dọn job kẹt." };
+    if (!owner) return { text: "Chỉ Chủ bot mới được gỡ câu hỏi bị kẹt." };
     const res = await env.LLM_USAGE_DB.batch([
       env.LLM_USAGE_DB.prepare(
-        "UPDATE ai_jobs SET status = 'completed', outcome = 'owner_cleanup', lease_until = 0, finished_at = ? WHERE status IN ('generating','delivering') AND lease_until > 0 AND lease_until < ?",
+        "UPDATE ai_jobs SET status = 'completed', outcome = 'owner_cleanup', lease_until = 0, finished_at = ? WHERE guild_id LIKE 'tg:%' AND status IN ('generating','delivering') AND lease_until > 0 AND lease_until < ?",
       ).bind(now, now),
       env.LLM_USAGE_DB.prepare("DELETE FROM ai_conversation_locks WHERE lease_until < ?").bind(now),
     ]);
-    await audit("cleanup_stuck", "global", `jobs=${res[0].meta.changes},locks=${res[1].meta.changes}`);
+    await audit("cleanup_stuck", GLOBAL_TG, `Đã gỡ ${res[0].meta.changes} câu hỏi`);
     const view = await renderTgPolicyTab(env);
-    return { ...view, text: `✅ Đã dọn ${res[0].meta.changes} job kẹt và ${res[1].meta.changes} lock hết hạn.\n\n${view.text}` };
+    return { ...view, text: `✅ Đã gỡ ${res[0].meta.changes} câu hỏi bị kẹt trên Telegram.\n\n${view.text}` };
   }
 
   if (pending.action === "srv_toggle_ai") {
+    if (!validTgScopeId(pending.target_id)) return { text: "Chỉ chỉnh được nhóm Telegram tại đây." };
     if (!await tgActorHasCapability(env, tgActorId, "manage_guild_ai", pending.target_id)) {
       return { text: "Bạn không còn quyền bật/tắt AI cho nhóm này." };
     }
@@ -778,65 +880,85 @@ async function executeTgPanelAction(
       env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES (?)").bind(pending.target_id),
       env.LLM_USAGE_DB.prepare("UPDATE bot_ai_settings SET ai_enabled = ?, version = version + 1 WHERE scope_id = ?").bind(nextAi, pending.target_id),
     ]);
-    await audit("srv_toggle_ai", pending.target_id, nextAi ? "on" : "off");
-    return { text: `✅ Đã ${nextAi ? "BẬT" : "TẮT"} AI cho nhóm ${pending.target_id}.` };
+    await audit("srv_toggle_ai", pending.target_id, nextAi ? "Bật" : "Tắt");
+    return { text: `✅ Đã ${nextAi ? "BẬT" : "TẮT"} AI cho nhóm ${pending.target_id.slice(3)}.` };
+  }
+
+  if (pending.action === "srv_toggle_mem" || pending.action === "srv_toggle_shared") {
+    if (!validTgScopeId(pending.target_id)) return { text: "Chỉ chỉnh được nhóm Telegram tại đây." };
+    if (!await tgActorHasCapability(env, tgActorId, "manage_guild_memory", pending.target_id)) {
+      return { text: "Bạn không còn quyền chỉnh trí nhớ cho nhóm này." };
+    }
+    if (pending.action === "srv_toggle_mem") {
+      const next = data.memory_enabled === 1 ? 1 : 0;
+      await env.LLM_USAGE_DB.batch([
+        env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES (?)").bind(pending.target_id),
+        env.LLM_USAGE_DB.prepare("UPDATE bot_ai_settings SET memory_enabled = ?, version = version + 1 WHERE scope_id = ?").bind(next, pending.target_id),
+      ]);
+      await audit("update_group_settings", pending.target_id, next ? "Trí nhớ:Bật" : "Trí nhớ:Tắt");
+      return { text: `✅ Đã ${next ? "BẬT" : "TẮT"} trí nhớ 24 giờ cho nhóm ${pending.target_id.slice(3)}.` };
+    }
+    const nextShared = data.shared_context_mode === "reply_and_thread" ? "reply_and_thread" : "off";
+    await env.LLM_USAGE_DB.batch([
+      env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES (?)").bind(pending.target_id),
+      env.LLM_USAGE_DB.prepare("UPDATE bot_ai_settings SET shared_context_mode = ?, version = version + 1 WHERE scope_id = ?").bind(nextShared, pending.target_id),
+    ]);
+    await audit("update_group_settings", pending.target_id, nextShared === "reply_and_thread" ? "Nhiều người:Bật" : "Nhiều người:Tắt");
+    return { text: `✅ Đã ${nextShared === "reply_and_thread" ? "BẬT" : "TẮT"} chế độ hiểu nhiều người chat cho nhóm ${pending.target_id.slice(3)}.` };
   }
 
   if (pending.action === "srv_block") {
-    if (!owner) return { text: "Chỉ chủ bot mới được chặn/bỏ chặn nhóm." };
+    if (!owner) return { text: "Chỉ Chủ bot mới được chặn hoặc bỏ chặn nhóm." };
+    if (!validTgScopeId(pending.target_id)) return { text: "Chỉ chỉnh được nhóm Telegram tại đây." };
     const nextBlocked = data.blocked === 1 ? 1 : 0;
     await env.LLM_USAGE_DB.batch([
       env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES (?)").bind(pending.target_id),
       env.LLM_USAGE_DB.prepare("UPDATE bot_ai_settings SET blocked = ?, version = version + 1 WHERE scope_id = ?").bind(nextBlocked, pending.target_id),
     ]);
-    await audit("srv_block", pending.target_id, nextBlocked ? "blocked" : "unblocked");
-    return { text: `✅ Đã ${nextBlocked ? "CHẶN" : "BỎ CHẶN"} nhóm ${pending.target_id}.` };
+    await audit("srv_block", pending.target_id, nextBlocked ? "Đã chặn" : "Đã bỏ chặn");
+    return { text: `✅ Đã ${nextBlocked ? "CHẶN" : "BỎ CHẶN"} nhóm ${pending.target_id.slice(3)}.` };
   }
 
   if (pending.action === "srv_quota") {
+    if (!validTgScopeId(pending.target_id)) return { text: "Chỉ chỉnh được nhóm Telegram tại đây." };
     if (!await tgActorHasCapability(env, tgActorId, "manage_quota_policy", pending.target_id)) {
-      return { text: "Bạn không còn quyền chỉnh quota nhóm này." };
+      return { text: "Bạn không còn quyền đổi giới hạn lượt hỏi của nhóm này." };
     }
     const quota = Math.max(1, Math.min(DAILY_REQUEST_LIMIT, Math.trunc(Number(data.quota))));
     await env.LLM_USAGE_DB.batch([
       env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES (?)").bind(pending.target_id),
       env.LLM_USAGE_DB.prepare("UPDATE bot_ai_settings SET daily_quota_override = ?, version = version + 1 WHERE scope_id = ?").bind(quota, pending.target_id),
     ]);
-    await audit("srv_quota", pending.target_id, String(quota));
-    return { text: `✅ Đã đặt quota nhóm ${pending.target_id} thành ${quota.toLocaleString("vi-VN")} request/ngày.` };
+    await audit("srv_quota", pending.target_id, `${quota} lượt/ngày`);
+    return { text: `✅ Đã đặt giới hạn nhóm ${pending.target_id.slice(3)} thành ${quota.toLocaleString("vi-VN")} lượt hỏi/ngày.` };
   }
 
   if (pending.action === "broadcast") {
     const target = String(data.target ?? "");
     const bodyText = String(data.body ?? "").slice(0, 1500);
-    if (target === "all" && !owner) return { text: "Chỉ chủ bot mới được gửi thông báo toàn bộ." };
-    if (target !== "all" && !await tgActorHasCapability(env, tgActorId, "send_announcement", target)) {
-      return { text: "Bạn không còn quyền gửi thông báo tới nhóm này." };
+    if (target === "all" && !owner) return { text: "Chỉ Chủ bot mới được gửi thông báo tới tất cả nhóm." };
+    if (target !== "all" && (!validTgScopeId(target) || !await tgActorHasCapability(env, tgActorId, "send_announcement", target))) {
+      return { text: "Bạn không có quyền gửi thông báo tới nhóm Telegram này." };
     }
     let targets: string[] = [];
     if (target === "all") {
       const cutoff = now - 48 * 60 * 60_000;
       const rows = await env.LLM_USAGE_DB.prepare(
-        "SELECT DISTINCT guild_id FROM ai_jobs WHERE created_at >= ? AND guild_id NOT LIKE 'dm:%' AND guild_id NOT LIKE 'tg:dm:%' LIMIT 30",
+        "SELECT DISTINCT guild_id FROM ai_jobs WHERE created_at >= ? AND guild_id LIKE 'tg:-%' LIMIT 30",
       ).bind(cutoff).all<{ guild_id: string }>();
-      targets = rows.results.map(r => r.guild_id).filter(validScopeId);
-    } else if (validScopeId(target)) {
+      targets = rows.results.map(r => r.guild_id).filter(validTgScopeId);
+    } else if (validTgScopeId(target)) {
       targets = [target];
     }
     let sent = 0;
     for (const scope of targets) {
       try {
-        if (scope.startsWith("tg:")) {
-          await sendTelegramChunk(scope.slice(3), `📢 Thông báo từ Yuuka:\n\n${bodyText}`, env.TELEGRAM_BOT_TOKEN, fetcher, { seq: 0 });
-          sent += 1;
-        } else if (env.DISCORD_BOT_TOKEN) {
-          const ok = await sendGuildAnnouncement(scope, "Thông báo hệ thống", bodyText, env.DISCORD_BOT_TOKEN, fetcher);
-          if (ok) sent += 1;
-        }
+        await sendTelegramChunk(scope.slice(3), `📢 Thông báo từ Yuuka:\n\n${bodyText}`, env.TELEGRAM_BOT_TOKEN, fetcher, { seq: 0 });
+        sent += 1;
       } catch { /* best-effort per target */ }
     }
-    await audit("broadcast", target, `sent=${sent}/${targets.length}`);
-    return { text: `✅ Đã gửi thông báo thành công tới ${sent}/${targets.length} đích (đích: ${target}).` };
+    await audit("broadcast", target, `Thành công ${sent}/${targets.length}`);
+    return { text: `✅ Đã gửi thông báo thành công tới ${sent}/${targets.length} nhóm Telegram.` };
   }
 
   return { text: "Thao tác không được hỗ trợ." };
@@ -876,34 +998,34 @@ function renderTgSettingsDraft(d: TgSettingsDraft, caps: { ai: boolean; memory: 
   const suffix = `${d.nonce}:${d.revision}`;
 
   const row1: TgButton[] = [];
-  if (caps.ai) row1.push({ text: `AI: ${d.ai_enabled ? "🟢 Bật" : "🔴 Tắt"}`, callback_data: `tgset:a:${suffix}` });
+  if (caps.ai) row1.push({ text: `AI nhóm: ${d.ai_enabled ? "🟢 Bật" : "🔴 Tắt"}`, callback_data: `tgset:a:${suffix}` });
   if (caps.memory) {
-    row1.push({ text: `Memory: ${d.memory_enabled ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:m:${suffix}` });
+    row1.push({ text: `Trí nhớ: ${d.memory_enabled ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:m:${suffix}` });
   }
   const row2: TgButton[] = [];
-  if (caps.memory) row2.push({ text: `Ngữ cảnh chung: ${sharedOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:h:${suffix}` });
+  if (caps.memory) row2.push({ text: `Nhiều người: ${sharedOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:h:${suffix}` });
   if (caps.features) {
-    row2.push({ text: `Vision: ${visionOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:v:${suffix}` });
-    row2.push({ text: `File Code: ${codeFileOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:f:${suffix}` });
+    row2.push({ text: `Đọc ảnh: ${visionOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:v:${suffix}` });
+    row2.push({ text: `Tệp code: ${codeFileOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:f:${suffix}` });
   }
 
   return {
     text: [
-      `⚙️ Yuuka · Cấu hình AI nhóm (${d.scope_id})`,
+      `⚙️ Yuuka · Cài đặt AI cho nhóm (${d.scope_id.slice(3)})`,
       "────────────────────────",
-      `• AI: ${d.ai_enabled ? "Bật" : "Tắt"}`,
-      `• Memory nhóm (cần user /memory on): ${d.memory_enabled ? "Bật" : "Tắt"}`,
-      `• Ngữ cảnh chung đa người dùng (Reply & Topic): ${sharedOn ? "Bật" : "Tắt (1-1)"}`,
-      `• Vision (đọc ảnh): ${visionOn ? "Bật" : "Tắt"} · Code-as-File: ${codeFileOn ? "Bật" : "Tắt"}`,
+      `• Trả lời AI trong nhóm: ${d.ai_enabled ? "Đang bật" : "Đang tắt"}`,
+      `• Trí nhớ nhóm (thành viên tự bật bằng /memory on): ${d.memory_enabled ? "Đang bật" : "Đang tắt"}`,
+      `• Hiểu nhiều người cùng trò chuyện (Reply & Chủ đề): ${sharedOn ? "Đang bật" : "Đang tắt (1-1)"}`,
+      `• Đọc hình ảnh: ${visionOn ? "Đang bật" : "Đang tắt"} · Tự gửi code thành tệp: ${codeFileOn ? "Đang bật" : "Đang tắt"}`,
       "",
-      "Bản nháp riêng (hết hạn 15 phút) — chỉ áp dụng sau khi bấm ✅ Lưu.",
+      "Bản nháp riêng (hết hạn sau 15 phút) — thay đổi chỉ áp dụng khi bạn bấm ✅ Lưu.",
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [
         ...(row1.length ? [row1] : []),
         ...(row2.length ? [row2] : []),
         [
-          { text: "✅ Lưu (Save)", callback_data: `tgset:s:${suffix}` },
+          { text: "✅ Lưu cài đặt", callback_data: `tgset:s:${suffix}` },
           { text: "🔄 Tải lại", callback_data: `tgset:r:${suffix}` },
           { text: "❌ Hủy", callback_data: `tgset:x:${suffix}` },
         ],
@@ -915,7 +1037,7 @@ function renderTgSettingsDraft(d: TgSettingsDraft, caps: { ai: boolean; memory: 
 async function openTgSettingsDraft(env: Env, tgActorId: string, scopeId: string): Promise<TgRenderedView> {
   const caps = await tgSettingsCaps(env, tgActorId, scopeId);
   if (!caps.any) {
-    return { text: "Chỉ chủ bot hoặc người quản lí do chủ bot cấp quyền cấu hình nhóm này mới được dùng /settings. Admin nhóm Telegram không tự có quyền này." };
+    return { text: "Chỉ Chủ bot hoặc quản trị viên được Chủ bot giao quyền chỉnh nhóm này mới dùng được /settings. Quản trị viên nhóm Telegram không tự có quyền này." };
   }
   const actorKey = tgManagerKey(tgActorId);
   const now = Date.now();
@@ -924,7 +1046,7 @@ async function openTgSettingsDraft(env: Env, tgActorId: string, scopeId: string)
     ai_enabled: number; memory_enabled: number; allowed_channels: string;
     shared_context_mode?: string; vision_enabled?: number; code_file_enabled?: number; version: number;
   }>();
-  if (!cur) return { text: "Không đọc được cấu hình nhóm." };
+  if (!cur) return { text: "Không đọc được cài đặt của nhóm." };
   const key = nonceHex();
   const shared: SharedContextMode = cur.shared_context_mode === "reply_and_thread" ? "reply_and_thread" : "off";
   const vision = cur.vision_enabled === 0 ? 0 : 1;
@@ -954,37 +1076,37 @@ async function openTgSettingsDraft(env: Env, tgActorId: string, scopeId: string)
   }, caps);
 }
 
-// --- GLOBAL EMERGENCY /AI_CONTROL ---
+// --- TELEGRAM-ONLY EMERGENCY /AI_CONTROL ---
 
 export async function renderTgAiControl(env: Env, tgActorId: string): Promise<TgRenderedView> {
   const owner = isTgOwner(env, tgActorId);
   const canPause = owner || await tgActorHasCapability(env, tgActorId, "emergency_pause_global");
   if (!canPause) {
-    return { text: "Chỉ chủ bot (hoặc Manager được cấp quyền emergency_pause_global) mới được dùng /ai_control trong DM." };
+    return { text: "Chỉ Chủ bot (hoặc quản trị viên được mở quyền dừng khẩn cấp) mới dùng được /ai_control trong tin nhắn riêng." };
   }
-  await env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES ('global')").run();
-  const cur = await env.LLM_USAGE_DB.prepare("SELECT ai_enabled FROM bot_ai_settings WHERE scope_id = 'global'").first<{ ai_enabled: number }>();
+  await env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES (?)").bind(GLOBAL_TG).run();
+  const cur = await env.LLM_USAGE_DB.prepare("SELECT ai_enabled FROM bot_ai_settings WHERE scope_id = ?").bind(GLOBAL_TG).first<{ ai_enabled: number }>();
   const on = cur?.ai_enabled !== 0;
   const buttons: TgButton[] = on
-    ? [{ text: "⛔ Tạm dừng AI toàn bot", callback_data: "tgai:p" }]
+    ? [{ text: "⏸️ Tạm dừng AI Telegram", callback_data: "tgai:p" }]
     : owner
-      ? [{ text: "▶️ Bật lại AI toàn bot", callback_data: "tgai:r" }]
+      ? [{ text: "▶️ Bật lại AI Telegram", callback_data: "tgai:r" }]
       : [];
   return {
-    text: `🛑 Điều khiển AI toàn hệ thống\nTrạng thái hiện tại: ${on ? "🟢 Đang bật" : "🔴 Đang TẠM DỪNG"}.\nTạm dừng áp dụng mọi nhóm/server và DM (kể cả chủ bot); panel & quản trị vẫn hoạt động.${!on && !owner ? "\nChỉ chủ bot mới được bật lại AI toàn bot." : ""}`,
+    text: `🛑 Bật / Tắt AI trên toàn bộ Telegram\nTrạng thái hiện tại: ${on ? "🟢 Đang hoạt động" : "🔴 Đang tạm dừng"}.\nThao tác này chỉ áp dụng riêng cho Telegram (không ảnh hưởng Discord). Bảng quản lý vẫn hoạt động bình thường.${!on && !owner ? "\nChỉ Chủ bot mới có thể bật lại AI." : ""}`,
     ...(buttons.length ? { replyMarkup: { inline_keyboard: [buttons] } } : {}),
   };
 }
 
-// --- OPERATIONAL /DASHBOARD (METADATA ONLY) ---
+// --- OPERATIONAL /DASHBOARD (TELEGRAM-ONLY, METADATA ONLY) ---
 
 export async function renderTgDashboard(env: Env, tgActorId: string, scopeId: string | null, page = 0): Promise<TgRenderedView> {
   const owner = isTgOwner(env, tgActorId);
   if (!scopeId && !owner) {
-    return { text: "Dashboard tổng quan trong DM chỉ dành cho chủ bot." };
+    return { text: "Báo cáo tổng hợp trong tin nhắn riêng chỉ dành cho Chủ bot." };
   }
   if (scopeId && !await tgActorHasCapability(env, tgActorId, "view_dashboard", scopeId)) {
-    return { text: "Dashboard chỉ dành cho chủ bot và người quản lí được cấp quyền xem dashboard tại nhóm này." };
+    return { text: "Chỉ Chủ bot hoặc quản trị viên được cấp quyền xem báo cáo tại nhóm này mới dùng được /dashboard." };
   }
   const cutoff = Date.now() - 48 * 60 * 60_000;
   const today = vietnamDate();
@@ -1004,53 +1126,60 @@ export async function renderTgDashboard(env: Env, tgActorId: string, scopeId: st
     ]);
     const st = (stats.results[0] ?? {}) as { total?: number; pending?: number; done?: number; avg_ms?: number | null };
     const used = (usage.results[0] as { request_count?: number } | undefined)?.request_count ?? 0;
-    const errs = (outcomes.results as Array<{ outcome: string; n: number }>).map(o => `${o.outcome}: ${o.n}`).join(" · ") || "Không có";
-    const avgSec = typeof st.avg_ms === "number" ? `${(st.avg_ms / 1000).toFixed(1)}s` : "n/a";
+    const errs = (outcomes.results as Array<{ outcome: string; n: number }>).map(o => `${translateOutcome(o.outcome)}: ${o.n}`).join(" · ") || "Không có";
+    const avgSec = typeof st.avg_ms === "number" ? `${(st.avg_ms / 1000).toFixed(1)} giây` : "chưa có dữ liệu";
     return {
       text: [
-        `📊 Dashboard 48h · ${scopeId}`,
+        `📊 Báo cáo hoạt động 48 giờ · Nhóm ${scopeId.slice(3)}`,
         "────────────────────────",
-        `• Quota hôm nay (${today}): ${used}/${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")}`,
-        `• Jobs 48h: ${st.total ?? 0} (hoàn tất: ${st.done ?? 0} · đang chờ: ${st.pending ?? 0})`,
-        `• Độ trễ trung bình: ${avgSec}`,
-        `• Lỗi/dừng: ${errs}`,
-        "Chỉ hiển thị metadata vận hành; không chứa nội dung chat.",
+        `• Lượt hỏi hôm nay (${today}): ${used}/${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")}`,
+        `• Câu hỏi trong 48 giờ: ${st.total ?? 0} (đã trả lời: ${st.done ?? 0} · đang chờ: ${st.pending ?? 0})`,
+        `• Tốc độ trả lời trung bình: ${avgSec}`,
+        `• Sự cố / tạm dừng: ${errs}`,
+        "Chỉ hiển thị số liệu thống kê, không lưu hay hiện nội dung trò chuyện.",
       ].join("\n"),
     };
   }
   const pageSize = 8;
   const curPage = Math.max(0, page);
-  const [globalStats, listRes] = await env.LLM_USAGE_DB.batch([
-    env.LLM_USAGE_DB.prepare(
-      `SELECT COUNT(*) AS total,
-              SUM(CASE WHEN status != 'completed' THEN 1 ELSE 0 END) AS pending,
-              SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS done,
-              AVG(CASE WHEN finished_at IS NOT NULL THEN finished_at - created_at END) AS avg_ms
-       FROM ai_jobs WHERE created_at >= ?`,
-    ).bind(cutoff),
-    env.LLM_USAGE_DB.prepare(
-      `SELECT guild_id, COUNT(*) AS total,
-              SUM(CASE WHEN outcome = 'answered' THEN 1 ELSE 0 END) AS ok
-       FROM ai_jobs WHERE created_at >= ? GROUP BY guild_id ORDER BY total DESC LIMIT ? OFFSET ?`,
-    ).bind(cutoff, pageSize + 1, curPage * pageSize),
+  const [labels, batchRes] = await Promise.all([
+    loadDirectoryLabels(env.LLM_USAGE_DB, "telegram", "scope"),
+    env.LLM_USAGE_DB.batch([
+      env.LLM_USAGE_DB.prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN status != 'completed' THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS done,
+                AVG(CASE WHEN finished_at IS NOT NULL THEN finished_at - created_at END) AS avg_ms
+         FROM ai_jobs WHERE created_at >= ? AND guild_id LIKE 'tg:%'`,
+      ).bind(cutoff),
+      env.LLM_USAGE_DB.prepare(
+        `SELECT guild_id, COUNT(*) AS total,
+                SUM(CASE WHEN outcome = 'answered' THEN 1 ELSE 0 END) AS ok
+         FROM ai_jobs WHERE created_at >= ? AND guild_id LIKE 'tg:%' GROUP BY guild_id ORDER BY total DESC LIMIT ? OFFSET ?`,
+      ).bind(cutoff, pageSize + 1, curPage * pageSize),
+    ]),
   ]);
+  const [globalStats, listRes] = batchRes;
   const st = (globalStats.results[0] ?? {}) as { total?: number; pending?: number; done?: number; avg_ms?: number | null };
   const rows = listRes.results as Array<{ guild_id: string; total: number; ok: number }>;
   const hasNext = rows.length > pageSize;
-  const lines = rows.slice(0, pageSize).map(r => `• ${r.guild_id}: ${r.total} jobs (trả lời: ${r.ok ?? 0})`);
-  const avgSec = typeof st.avg_ms === "number" ? `${(st.avg_ms / 1000).toFixed(1)}s` : "n/a";
+  const lines = rows.slice(0, pageSize).map(r => {
+    const name = labels.get(r.guild_id)?.displayName || r.guild_id.replace(/^tg:/, "");
+    return `• ${name}: ${r.total} câu hỏi (trả lời: ${r.ok ?? 0})`;
+  });
+  const avgSec = typeof st.avg_ms === "number" ? `${(st.avg_ms / 1000).toFixed(1)} giây` : "chưa có dữ liệu";
   return {
     text: [
-      `📊 Dashboard Toàn Hệ Thống 48h · Trang ${curPage + 1}`,
+      `📊 Báo cáo Telegram 48 giờ · Trang ${curPage + 1}`,
       "────────────────────────",
-      `• Tổng jobs 48h: ${st.total ?? 0} (xong: ${st.done ?? 0} · chờ: ${st.pending ?? 0} · TB: ${avgSec})`,
+      `• Tổng câu hỏi 48 giờ: ${st.total ?? 0} (xong: ${st.done ?? 0} · đang chờ: ${st.pending ?? 0} · TB: ${avgSec})`,
       "",
-      lines.join("\n") || "Chưa có hoạt động trong 48h qua.",
+      lines.join("\n") || "Chưa có hoạt động Telegram nào trong 48 giờ qua.",
     ].join("\n"),
     replyMarkup: {
       inline_keyboard: [[
         { text: "◀ Trước", callback_data: `tgdash:${Math.max(0, curPage - 1)}` },
-        { text: "🔄 Làm mới", callback_data: `tgdash:${curPage}` },
+        { text: "🔄 Tải lại", callback_data: `tgdash:${curPage}` },
         ...(hasNext ? [{ text: "Sau ▶", callback_data: `tgdash:${curPage + 1}` }] : []),
       ]],
     },
@@ -1061,15 +1190,15 @@ export async function renderTgDashboard(env: Env, tgActorId: string, scopeId: st
 
 export async function prepareTgClean(env: Env, tgActorId: string, chatId: string, scopeId: string, rawArg: string): Promise<TgRenderedView> {
   if (!await tgActorHasCapability(env, tgActorId, "clean_bot_messages", scopeId)) {
-    return { text: "Chỉ chủ bot hoặc Manager được cấp quyền clean_bot_messages tại nhóm này mới được dùng /clean." };
+    return { text: "Chỉ Chủ bot hoặc quản trị viên được cấp quyền dọn tin nhắn của bot tại nhóm này mới dùng được /clean." };
   }
   const amount = rawArg ? Number(rawArg) : 10;
   if (!Number.isInteger(amount) || amount < 1 || amount > 50) {
-    return { text: "Dùng /clean <1..50> (mặc định 10). Chỉ xóa tin nhắn do chính bot gửi." };
+    return { text: "Dùng /clean <1..50> (mặc định 10). Lệnh này chỉ xóa tin nhắn do chính bot gửi." };
   }
   const nonce = await createTgPanelAction(env.LLM_USAGE_DB, tgManagerKey(tgActorId), "tg_clean_bot", chatId, { chatId, scopeId, amount });
   return {
-    text: `🧹 Xác nhận xóa tối đa ${amount} tin nhắn gần nhất do chính bot gửi trong chat này?\n(Không chạm tới tin nhắn của thành viên · Hiệu lực 120 giây)`,
+    text: `🧹 Xác nhận xóa tối đa ${amount} tin nhắn gần nhất do chính bot gửi trong nhóm này?\n(Không chạm tới tin nhắn của thành viên · Hiệu lực 2 phút)`,
     replyMarkup: {
       inline_keyboard: [[
         { text: "✅ Xác nhận xóa", callback_data: `tgclean:c:${nonce}` },
@@ -1099,12 +1228,12 @@ async function authorizeTgModeration(
   fetcher: typeof fetch,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (!await tgActorHasCapability(env, tgActorId, "use_moderation", scopeId)) {
-    return { ok: false, reason: "Chỉ chủ bot hoặc người quản lí do chủ bot cấp quyền use_moderation tại nhóm này mới được dùng /moderate." };
+    return { ok: false, reason: "Chỉ Chủ bot hoặc quản trị viên được cấp quyền quản lý thành viên tại nhóm này mới dùng được /moderate." };
   }
   const token = env.TELEGRAM_BOT_TOKEN!;
   const me = await telegramApiJson<{ id?: number }>(token, "getMe", {}, fetcher);
   const botId = me.result?.id ? String(me.result.id) : "";
-  if (!botId) return { ok: false, reason: "Không xác minh được danh tính bot trên Telegram." };
+  if (!botId) return { ok: false, reason: "Không xác minh được tài khoản bot trên Telegram." };
 
   const [actorMem, botMem] = await Promise.all([
     telegramApiJson<TgChatMemberInfo>(token, "getChatMember", { chat_id: chatId, user_id: Number(tgActorId) }, fetcher),
@@ -1117,19 +1246,19 @@ async function authorizeTgModeration(
     return action === "delete" ? m.can_delete_messages === true : m.can_restrict_members === true;
   };
   if (!hasPrivilege(actorMem.result)) {
-    return { ok: false, reason: "Bạn thiếu quyền quản trị viên Telegram tương ứng trong nhóm này." };
+    return { ok: false, reason: "Bạn chưa có quyền quản trị viên Telegram tương ứng trong nhóm này." };
   }
   if (!hasPrivilege(botMem.result)) {
     return { ok: false, reason: "Bot chưa được cấp quyền quản trị viên Telegram tương ứng trong nhóm này." };
   }
   if (action !== "delete") {
-    if (!targetUserId || !tgUserId(targetUserId)) return { ok: false, reason: "Cần reply tin nhắn của thành viên đích hoặc nhập Telegram user ID hợp lệ." };
+    if (!targetUserId || !tgUserId(targetUserId)) return { ok: false, reason: "Hãy reply tin nhắn của thành viên đó hoặc nhập đúng ID Telegram." };
     if (targetUserId === botId || targetUserId === tgActorId || telegramOwnerIds(env).has(targetUserId)) {
-      return { ok: false, reason: "Không thể áp dụng thao tác quản trị lên chính bạn, bot hoặc chủ bot." };
+      return { ok: false, reason: "Không thể thực hiện thao tác này lên chính bạn, bot hoặc Chủ bot." };
     }
     const targetMem = await telegramApiJson<TgChatMemberInfo>(token, "getChatMember", { chat_id: chatId, user_id: Number(targetUserId) }, fetcher);
     if (targetMem.result?.status === "creator" || targetMem.result?.status === "administrator") {
-      return { ok: false, reason: "Không thể thao tác quản trị lên chủ nhóm hoặc quản trị viên nhóm." };
+      return { ok: false, reason: "Không thể áp dụng lên chủ nhóm hoặc quản trị viên nhóm." };
     }
   }
   return { ok: true };
@@ -1149,12 +1278,12 @@ export async function prepareTgModeration(
   if (!["mute", "unmute", "kick", "ban", "delete"].includes(sub)) {
     return {
       text: [
-        "🛡️ /moderate (xác nhận thủ công · cần quyền Manager + Admin nhóm Telegram):",
-        "• /moderate mute [user_id] <phút 1..40320> (hoặc reply tin + /moderate mute <phút>)",
-        "• /moderate unmute [user_id] (hoặc reply tin)",
-        "• /moderate kick [user_id] (hoặc reply tin)",
-        "• /moderate ban [user_id] (hoặc reply tin)",
-        "• /moderate delete (reply đúng tin nhắn cần xóa)",
+        "🛡️ Quản lý thành viên nhóm (/moderate — luôn cần bấm xác nhận):",
+        "• /moderate mute [ID] <số phút 1..40320> (hoặc reply tin nhắn + /moderate mute <phút>)",
+        "• /moderate unmute [ID] (hoặc reply tin nhắn)",
+        "• /moderate kick [ID] (hoặc reply tin nhắn)",
+        "• /moderate ban [ID] (hoặc reply tin nhắn)",
+        "• /moderate delete (reply đúng tin nhắn muốn xóa)",
       ].join("\n"),
     };
   }
@@ -1164,7 +1293,7 @@ export async function prepareTgModeration(
   let targetMessageId: string | undefined;
 
   if (sub === "delete") {
-    if (!replyMsg?.message_id) return { text: "Hãy reply trực tiếp vào tin nhắn cần xóa rồi gửi /moderate delete." };
+    if (!replyMsg?.message_id) return { text: "Hãy reply trực tiếp vào tin nhắn cần xóa rồi gõ /moderate delete." };
     targetMessageId = String(replyMsg.message_id);
   } else if (sub === "mute") {
     if (replyMsg?.from?.id && parts.length === 2) {
@@ -1174,17 +1303,17 @@ export async function prepareTgModeration(
       targetUserId = parts[1];
       minutes = Number(parts[2]);
     } else {
-      return { text: "Cú pháp: /moderate mute <user_id> <phút 1..40320> (hoặc reply tin + /moderate mute <phút>)." };
+      return { text: "Cách dùng: /moderate mute <ID> <phút 1..40320> (hoặc reply tin nhắn + /moderate mute <phút>)." };
     }
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 40320) {
-      return { text: "Thời hạn mute phải là số nguyên từ 1 đến 40320 phút (tối đa 28 ngày)." };
+      return { text: "Thời gian tắt tiếng phải là số nguyên từ 1 đến 40320 phút (tối đa 28 ngày)." };
     }
   } else {
     targetUserId = parts[1] ?? (replyMsg?.from?.id ? String(replyMsg.from.id) : undefined);
   }
 
   const auth = await authorizeTgModeration(env, tgActorId, chatId, scopeId, sub, targetUserId, fetcher);
-  if (!auth.ok) return { text: `${auth.reason} Chưa thực hiện thay đổi nào trên Telegram.` };
+  if (!auth.ok) return { text: `${auth.reason} Chưa thực hiện thay đổi nào trên nhóm.` };
 
   const id = crypto.randomUUID();
   const now = Date.now();
@@ -1202,13 +1331,17 @@ export async function prepareTgModeration(
   const desc = sub === "delete"
     ? `XÓA tin nhắn #${targetMessageId}`
     : sub === "mute"
-      ? `MUTE user ${targetUserId} trong ${minutes} phút`
-      : `${sub.toUpperCase()} user ${targetUserId}`;
+      ? `TẮT TIẾNG thành viên ${targetUserId} trong ${minutes} phút`
+      : sub === "unmute"
+        ? `MỞ TIẾNG thành viên ${targetUserId}`
+        : sub === "kick"
+          ? `MỜI RA KHỎI NHÓM thành viên ${targetUserId}`
+          : `CHẶN thành viên ${targetUserId}`;
   return {
-    text: `🛡️ Xem trước quản trị nhóm (${scopeId})\n• Thao tác: ${desc}\n• Kiểm tra quyền: đã xác minh Manager + Admin nhóm.\n\n⏳ Bấm Xác nhận trong 120 giây để thực thi.`,
+    text: `🛡️ Xem trước thao tác quản lý nhóm\n• Hành động: ${desc}\n• Kiểm tra quyền: hợp lệ.\n\n⏳ Bấm Xác nhận trong 2 phút để thực hiện.`,
     replyMarkup: {
       inline_keyboard: [[
-        { text: "✅ Xác nhận thực thi", callback_data: `tgmod:c:${id}` },
+        { text: "✅ Xác nhận thực hiện", callback_data: `tgmod:c:${id}` },
         { text: "❌ Hủy", callback_data: `tgmod:x:${id}` },
       ]],
     },
@@ -1226,34 +1359,35 @@ export async function handleTgExtendedCommand(
     chatId: string;
     scope: string;
     isDM: boolean;
+    appOrigin?: string;
     replyMsg?: { message_id?: number; from?: { id?: number } };
     fetcher: typeof fetch;
   },
 ): Promise<TgRenderedView | null> {
-  const { env, userId, chatId, scope, isDM, replyMsg, fetcher } = context;
+  const { env, userId, chatId, scope, isDM, appOrigin, replyMsg, fetcher } = context;
   const owner = isTgOwner(env, userId);
 
   if (command === "panel" && isDM) {
-    if (owner) return renderTgOwnerOverview(env);
-    return (await renderTgManagerOverview(env, userId)) ?? { text: "Chỉ chủ bot hoặc Manager được cấp quyền mới được mở panel." };
+    if (owner) return renderTgOwnerOverview(env, appOrigin);
+    return (await renderTgManagerOverview(env, userId, appOrigin)) ?? { text: "Chỉ Chủ bot hoặc quản trị viên được cấp quyền mới mở được bảng quản lý." };
   }
   if ((command === "admin_panel" || command === "admin-panel") && isDM) {
-    if (owner) return renderTgOwnerOverview(env);
-    return (await renderTgManagerOverview(env, userId)) ?? { text: "Bạn chưa có quyền quản lí." };
+    if (owner) return renderTgOwnerOverview(env, appOrigin);
+    return (await renderTgManagerOverview(env, userId, appOrigin)) ?? { text: "Bạn chưa được cấp quyền quản trị viên." };
   }
   if (command === "settings") {
-    if (isDM) return { text: "/settings chỉ dùng trong nhóm Telegram. Trong DM hãy dùng /panel hoặc /ai_control." };
+    if (isDM) return { text: "/settings chỉ dùng trong nhóm Telegram. Trong tin nhắn riêng hãy dùng /panel hoặc /ai_control." };
     return openTgSettingsDraft(env, userId, scope);
   }
   if (command === "ai_control" || command === "ai-control") {
-    if (!isDM) return { text: "/ai_control chỉ dùng trong DM với bot." };
+    if (!isDM) return { text: "/ai_control chỉ dùng trong tin nhắn riêng với bot." };
     return renderTgAiControl(env, userId);
   }
   if (command === "dashboard") {
     return renderTgDashboard(env, userId, isDM ? null : scope, 0);
   }
   if (command === "clean") {
-    if (isDM) return { text: "/clean dùng trong nhóm để dọn tin nhắn của chính bot." };
+    if (isDM) return { text: "/clean dùng trong nhóm để dọn tin nhắn gần đây của bot." };
     return prepareTgClean(env, userId, chatId, scope, commandArg);
   }
   if (command === "moderate") {
@@ -1261,49 +1395,53 @@ export async function handleTgExtendedCommand(
     return prepareTgModeration(env, userId, chatId, scope, commandArg, replyMsg, fetcher);
   }
   if (command === "setscope" && isDM) {
-    if (!owner) return { text: "Chỉ chủ bot mới được chỉnh phạm vi của Manager." };
+    if (!owner) return { text: "Chỉ Chủ bot mới được chọn phạm vi nhóm cho quản trị viên." };
     const [rawTarget, ...rest] = commandArg.trim().split(/\s+/).filter(Boolean);
     if (!rawTarget || !rest.length) {
-      return { text: "Cú pháp: /setscope <manager_id hoặc tg:id> <* hoặc danh sách scope cách nhau dấu phẩy>" };
+      return { text: "Cách dùng: /setscope <ID quản trị viên> <* hoặc danh sách ID nhóm Telegram cách nhau dấu phẩy>" };
     }
-    const targetId = rawTarget.startsWith("tg:") ? rawTarget : (await getManagerProfile(env.LLM_USAGE_DB, rawTarget)) ? rawTarget : `tg:${rawTarget}`;
+    const cleanRaw = rawTarget.replace(/^tg:/, "");
+    if (!tgUserId(cleanRaw)) return { text: "ID quản trị viên Telegram phải là chữ số." };
+    const targetId = `tg:${cleanRaw}`;
     const profile = await getManagerProfile(env.LLM_USAGE_DB, targetId);
-    if (!profile) return { text: `Không tìm thấy Manager ${targetId}.` };
-    const scopes = sanitizeAllowedScopes(rest.join(" "));
+    if (!profile) return { text: `Không tìm thấy quản trị viên Telegram ${cleanRaw}.` };
+    const scopes = sanitizeTgScopes(rest.join(" "));
     const nonce = await createTgPanelAction(env.LLM_USAGE_DB, tgManagerKey(userId), "update_manager_perms", targetId, {
-      capabilities: [...profile.capabilities],
+      capabilities: [...profile.capabilities].filter(c => TG_CAP_SET.has(c)),
       allowedScopes: scopes,
     });
-    return confirmView("tgp", nonce, `Xác nhận đặt phạm vi Manager ${targetId} thành: ${scopes === "*" ? "Toàn hệ thống (*)" : scopes.join(", ")}?`);
+    return confirmView("tgp", nonce, `Xác nhận đặt phạm vi nhóm cho quản trị viên ${cleanRaw} thành: ${scopes === "*" ? "Tất cả nhóm Telegram" : scopes.map(s => s.slice(3)).join(", ")}?`);
   }
   if (command === "setquota" && isDM) {
-    const [targetScope, rawQuota] = commandArg.trim().split(/\s+/).filter(Boolean);
+    const [rawScope, rawQuota] = commandArg.trim().split(/\s+/).filter(Boolean);
+    const targetScope = rawScope ? normalizeTgScopeInput(rawScope) : "";
     const quota = Number(rawQuota);
-    if (!targetScope || !validScopeId(targetScope) || !Number.isInteger(quota) || quota < 1 || quota > DAILY_REQUEST_LIMIT) {
-      return { text: `Cú pháp: /setquota <scope_id> <1..${DAILY_REQUEST_LIMIT}> (ví dụ /setquota tg:-100123456789 500)` };
+    if (!targetScope || !validTgScopeId(targetScope) || !Number.isInteger(quota) || quota < 1 || quota > DAILY_REQUEST_LIMIT) {
+      return { text: `Cách dùng: /setquota <ID nhóm Telegram> <1..${DAILY_REQUEST_LIMIT}> (ví dụ: /setquota -1001234567890 500)` };
     }
     if (!await tgActorHasCapability(env, userId, "manage_quota_policy", targetScope)) {
-      return { text: "Bạn không có quyền chỉnh quota cho nhóm này." };
+      return { text: "Bạn chưa được cấp quyền đổi giới hạn lượt hỏi cho nhóm này." };
     }
     const prefix: "tgp" | "tga" = owner ? "tgp" : "tga";
     const nonce = await createTgPanelAction(env.LLM_USAGE_DB, tgManagerKey(userId), "srv_quota", targetScope, { quota });
-    return confirmView(prefix, nonce, `Xác nhận đặt quota nhóm ${targetScope} thành ${quota.toLocaleString("vi-VN")} request/ngày?`);
+    return confirmView(prefix, nonce, `Xác nhận đặt giới hạn cho nhóm ${targetScope.slice(3)} thành ${quota.toLocaleString("vi-VN")} lượt hỏi/ngày?`);
   }
   if (command === "broadcast" && isDM) {
     const match = commandArg.match(/^(\S+)\s+([\s\S]+)$/);
-    if (!match) return { text: "Cú pháp: /broadcast <all|scope_id> <nội dung thông báo>" };
-    const [, target, body] = match;
+    if (!match) return { text: "Cách dùng: /broadcast <all hoặc ID nhóm Telegram> <nội dung thông báo>" };
+    const [, rawTarget, body] = match;
+    const target = rawTarget === "all" ? "all" : normalizeTgScopeInput(rawTarget);
     if (target === "all") {
-      if (!owner) return { text: "Chỉ chủ bot mới được broadcast tới tất cả nhóm (all)." };
+      if (!owner) return { text: "Chỉ Chủ bot mới được gửi thông báo tới tất cả nhóm." };
     } else {
-      if (!validScopeId(target)) return { text: "Đích không hợp lệ (dùng Guild ID hoặc tg:-100...)." };
+      if (!validTgScopeId(target)) return { text: "ID nhóm Telegram không hợp lệ (ví dụ: -1001234567890)." };
       if (!await tgActorHasCapability(env, userId, "send_announcement", target)) {
-        return { text: "Bạn không có quyền gửi thông báo tới nhóm này." };
+        return { text: "Bạn chưa được cấp quyền gửi thông báo tới nhóm này." };
       }
     }
     const prefix: "tgp" | "tga" = owner ? "tgp" : "tga";
     const nonce = await createTgPanelAction(env.LLM_USAGE_DB, tgManagerKey(userId), "broadcast", target, { target, body: body.slice(0, 1500) });
-    return confirmView(prefix, nonce, `📢 Xem trước Broadcast → ${target === "all" ? "TẤT CẢ nhóm hoạt động 48h" : target}:\n\n${body.slice(0, 800)}`, "✅ Xác nhận gửi");
+    return confirmView(prefix, nonce, `📢 Xem trước thông báo → ${target === "all" ? "TẤT CẢ nhóm Telegram hoạt động 48 giờ" : `Nhóm ${target.slice(3)}`}:\n\n${body.slice(0, 800)}`, "✅ Xác nhận gửi");
   }
 
   return null;
@@ -1317,11 +1455,12 @@ export async function handleTgExtendedCallback(
     chatId: string;
     messageId?: number;
     isDM: boolean;
+    appOrigin?: string;
     fetcher: typeof fetch;
     answerCb: (text: string) => Promise<void>;
   },
 ): Promise<TgRenderedView | null> {
-  const { env, actorId, chatId, isDM, fetcher, answerCb } = context;
+  const { env, actorId, chatId, isDM, appOrigin, fetcher, answerCb } = context;
   const owner = isTgOwner(env, actorId);
   const actorKey = tgManagerKey(actorId);
   const scope = isDM ? `tg:dm:${actorId}` : `tg:${chatId}`;
@@ -1341,12 +1480,12 @@ export async function handleTgExtendedCallback(
     const store = new Conversations(env.LLM_USAGE_DB);
     const st = await store.state(btn.session_key, now);
     if (!st || st.enabled !== 1 || st.epoch !== btn.epoch) {
-      await answerCb("Phiên memory đã thay đổi.");
+      await answerCb("Phiên trí nhớ đã thay đổi.");
       return null;
     }
     await store.forget(btn.session_key);
-    await answerCb("Đã xóa memory phiên này.");
-    return { text: "🆕 Đã xóa memory cuộc trò chuyện này. Tin nhắn tiếp theo sẽ bắt đầu chủ đề mới." };
+    await answerCb("Đã xóa trí nhớ phiên này.");
+    return { text: "🆕 Đã xóa trí nhớ cuộc trò chuyện này. Tin nhắn tiếp theo sẽ bắt đầu chủ đề mới." };
   }
 
   // 2. Group /settings inline panel callbacks
@@ -1367,13 +1506,13 @@ export async function handleTgExtendedCallback(
     if (act === "x") {
       await env.LLM_USAGE_DB.prepare(`UPDATE bot_settings_drafts SET consumed_at = ? WHERE ${where}`).bind(now, ...args).run();
       await answerCb("Đã hủy bản nháp.");
-      return { text: "❌ Đã hủy bản nháp /settings. Cấu hình nhóm không thay đổi." };
+      return { text: "❌ Đã hủy bản nháp cài đặt. Cài đặt nhóm không thay đổi." };
     }
     const caps = await tgSettingsCaps(env, actorId, scope);
-    if (!caps.any) { await answerCb("Quyền cấu hình đã bị thu hồi."); return null; }
+    if (!caps.any) { await answerCb("Quyền chỉnh cài đặt của bạn đã thay đổi."); return null; }
     if (act === "r") {
       await env.LLM_USAGE_DB.prepare(`UPDATE bot_settings_drafts SET consumed_at = ? WHERE ${where}`).bind(now, ...args).run();
-      await answerCb("Đã tải lại cấu hình mới nhất.");
+      await answerCb("Đã tải lại cài đặt mới nhất.");
       return openTgSettingsDraft(env, actorId, scope);
     }
     if (act === "s") {
@@ -1381,12 +1520,12 @@ export async function handleTgExtendedCallback(
         ai_enabled: number; memory_enabled: number; shared_context_mode?: string; vision_enabled?: number; code_file_enabled?: number;
       }>();
       if (live) {
-        if (d.ai_enabled !== live.ai_enabled && !caps.ai) { await answerCb("Thiếu quyền AI."); return null; }
+        if (d.ai_enabled !== live.ai_enabled && !caps.ai) { await answerCb("Thiếu quyền bật/tắt AI."); return null; }
         if ((d.memory_enabled !== live.memory_enabled || (d.shared_context_mode ?? "off") !== (live.shared_context_mode ?? "off")) && !caps.memory) {
-          await answerCb("Thiếu quyền Memory."); return null;
+          await answerCb("Thiếu quyền chỉnh trí nhớ."); return null;
         }
         if (((d.vision_enabled ?? 1) !== (live.vision_enabled ?? 1) || (d.code_file_enabled ?? 1) !== (live.code_file_enabled ?? 1)) && !caps.features) {
-          await answerCb("Thiếu quyền Vision/File."); return null;
+          await answerCb("Thiếu quyền đọc ảnh/tệp code."); return null;
         }
       }
       const shared: SharedContextMode = d.shared_context_mode === "reply_and_thread" ? "reply_and_thread" : "off";
@@ -1409,11 +1548,11 @@ export async function handleTgExtendedCallback(
         ).bind(now, ...args, scope, d.nonce),
       ]);
       if (res[0].meta.changes !== 1) {
-        await answerCb("Chưa lưu: cấu hình đã thay đổi.");
-        return { text: "⚠️ Chưa lưu vì cấu hình hoặc bản nháp đã cũ. Mở lại /settings để tải bản mới." };
+        await answerCb("Chưa lưu: cài đặt vừa thay đổi.");
+        return { text: "⚠️ Chưa lưu vì cài đặt vừa có người sửa. Hãy mở lại /settings để tải bản mới nhất." };
       }
-      await answerCb("Đã lưu cấu hình nhóm.");
-      return { text: `✅ Đã lưu cấu hình AI cho nhóm ${scope}. Chính sách mới áp dụng ngay cho các yêu cầu tiếp theo.` };
+      await answerCb("Đã lưu cài đặt nhóm.");
+      return { text: `✅ Đã lưu cài đặt AI cho nhóm. Thay đổi áp dụng ngay từ câu hỏi tiếp theo.` };
     }
 
     const colMap: Record<string, [string, unknown, boolean]> = {
@@ -1424,7 +1563,7 @@ export async function handleTgExtendedCallback(
       f: ["code_file_enabled", d.code_file_enabled === 0 ? 1 : 0, caps.features],
     };
     const [col, val, allowed] = colMap[act];
-    if (!allowed) { await answerCb("Chủ bot chưa cấp quyền chỉnh mục này."); return null; }
+    if (!allowed) { await answerCb("Chủ bot chưa mở quyền chỉnh mục này cho bạn."); return null; }
     const upd = await env.LLM_USAGE_DB.prepare(`UPDATE bot_settings_drafts SET ${col} = ?, revision = revision + 1 WHERE ${where}`)
       .bind(val, ...args).run();
     if (upd.meta.changes !== 1) { await answerCb("Bản nháp đã cũ."); return null; }
@@ -1432,18 +1571,18 @@ export async function handleTgExtendedCallback(
     return renderTgSettingsDraft({ ...d, [col]: val, revision: d.revision + 1 }, caps);
   }
 
-  // 3. Global Emergency /ai_control callbacks (DM only)
+  // 3. Telegram-Only Emergency /ai_control callbacks (DM only)
   if (data.startsWith("tgai:")) {
-    if (!isDM) { await answerCb("Chỉ dùng trong DM."); return null; }
+    if (!isDM) { await answerCb("Chỉ dùng trong tin nhắn riêng."); return null; }
     const canPause = owner || await tgActorHasCapability(env, actorId, "emergency_pause_global");
-    if (!canPause) { await answerCb("Bạn không có quyền điều khiển AI toàn bot."); return null; }
+    if (!canPause) { await answerCb("Bạn không có quyền điều khiển AI Telegram."); return null; }
     if (data === "tgai:p" || data === "tgai:r") {
-      if (data === "tgai:r" && !owner) { await answerCb("Chỉ chủ bot mới được bật lại AI toàn bot."); return null; }
+      if (data === "tgai:r" && !owner) { await answerCb("Chỉ Chủ bot mới được bật lại AI Telegram."); return null; }
       const nextAi = data === "tgai:p" ? 0 : 1;
-      const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "global_ai_toggle", GLOBAL, { ai_enabled: nextAi });
+      const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "global_ai_toggle", GLOBAL_TG, { ai_enabled: nextAi });
       await answerCb("Mở xác nhận.");
       return {
-        text: `🛑 Xác nhận ${nextAi ? "BẬT LẠI" : "TẠM DỪNG"} AI toàn hệ thống? Áp dụng mọi nhóm/server và DM.\n⏳ Hiệu lực 120 giây.`,
+        text: `🛑 Xác nhận ${nextAi ? "BẬT LẠI" : "TẠM DỪNG"} AI trên toàn bộ Telegram? (Discord không bị ảnh hưởng.)\n⏳ Hiệu lực 2 phút.`,
         replyMarkup: {
           inline_keyboard: [[
             { text: "✅ Xác nhận", callback_data: `tgai:c:${nonce}` },
@@ -1467,18 +1606,18 @@ export async function handleTgExtendedCallback(
       ).bind(nonce, actorKey, now).first<{ payload: string }>();
       if (!rec) { await answerCb("Xác nhận đã hết hạn."); return null; }
       const nextAi = (JSON.parse(rec.payload) as { ai_enabled?: number }).ai_enabled === 1 ? 1 : 0;
-      if (nextAi === 1 && !owner) { await answerCb("Chỉ chủ bot mới được bật lại AI."); return null; }
+      if (nextAi === 1 && !owner) { await answerCb("Chỉ Chủ bot mới được bật lại AI."); return null; }
       const claim = await env.LLM_USAGE_DB.prepare(
         "UPDATE bot_panel_actions SET consumed_at = ? WHERE nonce = ? AND actor_id = ? AND consumed_at IS NULL AND expires_at > ?",
       ).bind(now, nonce, actorKey, now).run();
       if (claim.meta.changes !== 1) { await answerCb("Xác nhận đã dùng."); return null; }
       await env.LLM_USAGE_DB.batch([
-        env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES ('global')"),
-        env.LLM_USAGE_DB.prepare("UPDATE bot_ai_settings SET ai_enabled = ?, version = version + 1 WHERE scope_id = 'global'").bind(nextAi),
-        env.LLM_USAGE_DB.prepare("INSERT INTO bot_panel_audit(actor_id, action, target_id, detail, created_at) VALUES (?, 'global_ai_toggle', 'global', ?, ?)")
-          .bind(actorKey, nextAi ? "resume" : "pause", now),
+        env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES (?)").bind(GLOBAL_TG),
+        env.LLM_USAGE_DB.prepare("UPDATE bot_ai_settings SET ai_enabled = ?, version = version + 1 WHERE scope_id = ?").bind(nextAi, GLOBAL_TG),
+        env.LLM_USAGE_DB.prepare("INSERT INTO bot_panel_audit(actor_id, action, target_id, detail, created_at) VALUES (?, 'global_ai_toggle', ?, ?, ?)")
+          .bind(actorKey, GLOBAL_TG, nextAi ? "Bật lại AI Telegram" : "Tạm dừng AI Telegram", now),
       ]);
-      await answerCb(nextAi ? "Đã bật lại AI toàn bot." : "Đã tạm dừng AI toàn bot.");
+      await answerCb(nextAi ? "Đã bật lại AI Telegram." : "Đã tạm dừng AI Telegram.");
       return renderTgAiControl(env, actorId);
     }
     return null;
@@ -1487,7 +1626,7 @@ export async function handleTgExtendedCallback(
   // 4. Dashboard pagination callback
   const dashMatch = data.match(/^tgdash:(\d{1,4})$/);
   if (dashMatch) {
-    if (!isDM || !owner) { await answerCb("Chỉ chủ bot xem dashboard tổng quan."); return null; }
+    if (!isDM || !owner) { await answerCb("Chỉ Chủ bot xem báo cáo tổng hợp."); return null; }
     await answerCb("Đã cập nhật.");
     return renderTgDashboard(env, actorId, null, Number(dashMatch[1]));
   }
@@ -1501,7 +1640,7 @@ export async function handleTgExtendedCallback(
       await env.LLM_USAGE_DB.prepare("UPDATE bot_panel_actions SET consumed_at = ? WHERE nonce = ? AND actor_id = ? AND consumed_at IS NULL")
         .bind(now, nonce, actorKey).run();
       await answerCb("Đã hủy.");
-      return { text: "❌ Đã hủy dọn tin nhắn bot." };
+      return { text: "❌ Đã hủy dọn tin nhắn của bot." };
     }
     const pending = await env.LLM_USAGE_DB.prepare(
       "SELECT payload FROM bot_panel_actions WHERE nonce = ? AND actor_id = ? AND action = 'tg_clean_bot' AND consumed_at IS NULL AND expires_at > ?",
@@ -1509,7 +1648,7 @@ export async function handleTgExtendedCallback(
     if (!pending) { await answerCb("Xác nhận đã hết hạn."); return null; }
     const payload = JSON.parse(pending.payload) as { chatId: string; scopeId: string; amount: number };
     if (!await tgActorHasCapability(env, actorId, "clean_bot_messages", payload.scopeId)) {
-      await answerCb("Bạn không còn quyền clean_bot_messages.");
+      await answerCb("Bạn không còn quyền dọn tin nhắn của bot.");
       return null;
     }
     const claim = await env.LLM_USAGE_DB.prepare(
@@ -1530,9 +1669,9 @@ export async function handleTgExtendedCallback(
     }
     await env.LLM_USAGE_DB.prepare(
       "INSERT INTO bot_panel_audit(actor_id, action, target_id, detail, created_at) VALUES (?, 'clean_bot_messages', ?, ?, ?)",
-    ).bind(actorKey, payload.scopeId, `deleted=${deleted}/${rows.results.length}`, now).run();
+    ).bind(actorKey, payload.scopeId, `Đã xóa ${deleted}/${rows.results.length} tin`, now).run();
     await answerCb(`Đã xóa ${deleted} tin nhắn của bot.`);
-    return { text: `🧹 Đã xóa ${deleted}/${rows.results.length} tin nhắn gần nhất do chính bot gửi (không đụng tin thành viên).` };
+    return { text: `🧹 Đã xóa ${deleted}/${rows.results.length} tin nhắn gần nhất do chính bot gửi (không chạm tin nhắn thành viên).` };
   }
 
   // 6. Group moderation confirm/cancel
@@ -1551,7 +1690,7 @@ export async function handleTgExtendedCallback(
         env.LLM_USAGE_DB.prepare("UPDATE bot_guild_audit SET status = 'cancelled' WHERE id = ?").bind(id),
       ]);
       await answerCb("Đã hủy.");
-      return { text: "❌ Đã hủy thao tác quản trị." };
+      return { text: "❌ Đã hủy thao tác quản lý nhóm." };
     }
     const p = JSON.parse(rec.payload) as { sub: TgModAction; chatId: string; targetUserId?: string; targetMessageId?: string; minutes?: number };
     const auth = await authorizeTgModeration(env, actorId, p.chatId, scope, p.sub, p.targetUserId, fetcher);
@@ -1599,22 +1738,22 @@ export async function handleTgExtendedCallback(
       env.LLM_USAGE_DB.prepare("UPDATE bot_admin_actions SET status = ? WHERE id = ?").bind(finalStatus, id),
       env.LLM_USAGE_DB.prepare("UPDATE bot_guild_audit SET status = ? WHERE id = ?").bind(finalStatus, id),
     ]);
-    await answerCb(ok ? "Đã thực thi." : "Telegram từ chối thao tác.");
-    return { text: ok ? `✅ Đã thực thi /moderate ${p.sub} (${p.targetUserId ?? `#${p.targetMessageId}`}).` : `⚠️ Telegram trả lỗi khi thực thi /moderate ${p.sub}. Kiểm tra thứ bậc quyền trong nhóm.` };
+    await answerCb(ok ? "Đã thực hiện." : "Telegram từ chối thao tác.");
+    return { text: ok ? `✅ Đã thực hiện ${p.sub} (${p.targetUserId ?? `#${p.targetMessageId}`}).` : `⚠️ Telegram trả lỗi khi thực hiện ${p.sub}. Kiểm tra lại quyền của bot trong nhóm.` };
   }
 
-  // 7. 7-Tab Owner DM Panel & Delegated Manager Panel callbacks (DM only)
+  // 7. 6-Tab Telegram-Only Owner DM Panel & Delegated Manager Panel callbacks (DM only)
   if (!data.startsWith("tgp:") && !data.startsWith("tga:")) return null;
-  if (!isDM) { await answerCb("Panel chỉ dùng trong DM."); return null; }
+  if (!isDM) { await answerCb("Bảng quản lý chỉ dùng trong tin nhắn riêng."); return null; }
   const isOwnerNamespace = data.startsWith("tgp:");
-  if (isOwnerNamespace && !owner) { await answerCb("Chỉ chủ bot được dùng Owner Panel."); return null; }
+  if (isOwnerNamespace && !owner) { await answerCb("Chỉ Chủ bot được dùng mục này."); return null; }
 
   let mgrInfo: { profile: NonNullable<Awaited<ReturnType<typeof getManagerProfile>>>; effective: Set<ManagerCapability> } | null = null;
   let allowedTabs: Set<TgTab> | undefined;
   if (!owner) {
     mgrInfo = await effectiveManagerCapabilities(env.LLM_USAGE_DB, actorKey);
-    if (!mgrInfo) { await answerCb("Bạn không có quyền quản lí."); return null; }
-    allowedTabs = managerAllowedTabs(mgrInfo.effective);
+    if (!mgrInfo) { await answerCb("Bạn không có quyền quản trị viên."); return null; }
+    allowedTabs = managerAllowedTabs(new Set([...mgrInfo.effective].filter(c => TG_CAP_SET.has(c))));
   }
   const prefix: "tgp" | "tga" = owner ? "tgp" : "tga";
 
@@ -1632,123 +1771,126 @@ export async function handleTgExtendedCallback(
     return executeTgPanelAction(env, actorId, nonce, owner, fetcher);
   }
 
-  // Tab switch
-  const tabMatch = data.match(/^(?:tgp|tga):tab:(ov|mg|sv|po|au|bc|dc)$/);
+  // Tab switch (strictly 6 Telegram-only tabs)
+  const tabMatch = data.match(/^(?:tgp|tga):tab:(ov|mg|sv|po|au|bc)$/);
   if (tabMatch) {
     const tab = tabMatch[1] as TgTab;
-    if (allowedTabs && !allowedTabs.has(tab)) { await answerCb("Bạn chưa được cấp quyền mục này."); return null; }
-    await answerCb("Đã chuyển tab.");
-    if (tab === "ov") return owner ? renderTgOwnerOverview(env) : renderTgManagerOverview(env, actorId);
+    if (allowedTabs && !allowedTabs.has(tab)) { await answerCb("Bạn chưa được mở quyền mục này."); return null; }
+    await answerCb("Đã chuyển mục.");
+    if (tab === "ov") return owner ? renderTgOwnerOverview(env, appOrigin) : renderTgManagerOverview(env, actorId, appOrigin);
     if (tab === "mg") return owner ? renderTgManagersTab(env) : null;
     if (tab === "sv") return renderTgServersTab(env, { prefix, allowedScopes: mgrInfo?.profile.allowedScopes, allowedTabs });
     if (tab === "po") return owner ? renderTgPolicyTab(env) : null;
     if (tab === "au") return renderTgAuditTab(env, { prefix, allowedTabs, includeOwnerAudit: owner });
-    if (tab === "bc") return renderTgBroadcastTab(owner, prefix, allowedTabs);
-    if (tab === "dc") return owner ? renderTgDiscordBridgeTab(env) : null;
+    if (tab === "bc") return renderTgBroadcastTab(owner, prefix, allowedTabs, appOrigin);
   }
 
-  // Manager Detail / Preset / Single Capability Toggle / Revoke (Owner only)
+  // Manager Detail / Preset / Single Capability Toggle / Revoke (Owner only, strictly tg:*)
   if (owner && data.startsWith("tgp:mg:")) {
     const targetId = data.slice("tgp:mg:".length);
-    if (!validManagerId(targetId)) { await answerCb("ID không hợp lệ."); return null; }
-    await answerCb("Mở chi tiết Manager.");
-    return (await renderTgManagerDetail(env, targetId)) ?? { text: "Không tìm thấy Manager này." };
+    if (!validTgManagerId(targetId)) { await answerCb("Chỉ xem được quản trị viên Telegram."); return null; }
+    await answerCb("Mở chi tiết quản trị viên.");
+    return (await renderTgManagerDetail(env, targetId)) ?? { text: "Không tìm thấy quản trị viên này." };
   }
   if (owner && data.startsWith("tgp:mp:")) {
-    const m = data.match(/^tgp:mp:((?:tg:)?\d{1,20}):(o|p|m)$/);
-    if (!m) { await answerCb("Preset không hợp lệ."); return null; }
+    const m = data.match(/^tgp:mp:(tg:\d{1,20}):(o|p|m)$/);
+    if (!m) { await answerCb("Mức quyền không hợp lệ."); return null; }
     const [, targetId, code] = m;
     const preset = PRESET_CODES[code];
-    const caps = [...MANAGER_PRESETS[preset]];
+    const caps = MANAGER_PRESETS[preset].filter(c => TG_CAP_SET.has(c));
     const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "update_manager_perms", targetId, { capabilities: caps });
     await answerCb("Mở xác nhận.");
-    return confirmView("tgp", nonce, `Xác nhận đổi Preset cho ${targetId} sang ${preset} (${caps.length}/12 quyền)?`);
+    return confirmView("tgp", nonce, `Xác nhận đổi mức quyền cho ${targetId.slice(3)} sang "${PRESET_LABELS[preset]}" (${caps.length}/${TELEGRAM_CAPABILITIES.length} quyền)?`);
   }
   if (owner && data.startsWith("tgp:mc:")) {
-    const m = data.match(/^tgp:mc:((?:tg:)?\d{1,20}):(\d{1,2})$/);
+    const m = data.match(/^tgp:mc:(tg:\d{1,20}):(\d{1,2})$/);
     if (!m) { await answerCb("Quyền không hợp lệ."); return null; }
     const [, targetId, idxStr] = m;
-    const cap = MANAGER_CAPABILITIES[Number(idxStr)];
+    const cap = TELEGRAM_CAPABILITIES[Number(idxStr)];
     if (!cap) { await answerCb("Quyền không hợp lệ."); return null; }
     const profile = await getManagerProfile(env.LLM_USAGE_DB, targetId);
-    if (!profile) { await answerCb("Manager không tồn tại."); return null; }
-    const next = new Set(profile.capabilities);
+    if (!profile) { await answerCb("Quản trị viên không tồn tại."); return null; }
+    const next = new Set([...profile.capabilities].filter(c => TG_CAP_SET.has(c)));
     const adding = !next.has(cap);
     if (adding) next.add(cap); else next.delete(cap);
     const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "update_manager_perms", targetId, { capabilities: [...next] });
     await answerCb("Mở xác nhận.");
-    return confirmView("tgp", nonce, `Xác nhận ${adding ? "BẬT" : "TẮT"} quyền "${CAPABILITY_LABELS[cap]}" (${cap}) cho ${targetId}?`);
+    return confirmView("tgp", nonce, `Xác nhận ${adding ? "MỞ" : "TẮT"} quyền "${CAPABILITY_LABELS[cap]}" cho quản trị viên ${targetId.slice(3)}?`);
   }
   if (owner && data.startsWith("tgp:mr:")) {
     const targetId = data.slice("tgp:mr:".length);
-    if (!validManagerId(targetId)) { await answerCb("ID không hợp lệ."); return null; }
+    if (!validTgManagerId(targetId)) { await answerCb("ID không hợp lệ."); return null; }
     const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "revoke_manager", targetId, {});
     await answerCb("Mở xác nhận.");
-    return confirmView("tgp", nonce, `🗑️ Xác nhận THU HỒI toàn bộ quyền Manager của ${targetId}?`, "🗑️ Xác nhận thu hồi");
+    return confirmView("tgp", nonce, `🗑️ Xác nhận GỠ toàn bộ quyền quản trị viên Telegram của ${targetId.slice(3)}?`, "🗑️ Xác nhận gỡ");
   }
 
   // Global Policy Ceiling & Defaults (Owner only)
   if (owner && data === "tgp:cl") {
-    await answerCb("Mở trần quyền Manager.");
+    await answerCb("Mở giới hạn quyền chung.");
     return renderTgCeilingView(env);
   }
   if (owner && data.startsWith("tgp:cs:")) {
-    const cap = MANAGER_CAPABILITIES[Number(data.slice("tgp:cs:".length))];
+    const cap = TELEGRAM_CAPABILITIES[Number(data.slice("tgp:cs:".length))];
     if (!cap) { await answerCb("Quyền không hợp lệ."); return null; }
     const cur = await getManagerPolicyCeiling(env.LLM_USAGE_DB);
-    const opening = !cur.has(cap);
-    if (opening) cur.add(cap); else cur.delete(cap);
-    const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "update_ceiling", "global", { capabilities: [...cur] });
+    const tgCur = new Set(TELEGRAM_CAPABILITIES.filter(c => cur.has(c)));
+    const opening = !tgCur.has(cap);
+    if (opening) tgCur.add(cap); else tgCur.delete(cap);
+    const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "update_ceiling", GLOBAL_TG, { capabilities: [...tgCur] });
     await answerCb("Mở xác nhận.");
-    return confirmView("tgp", nonce, `🔒 Xác nhận ${opening ? "MỞ" : "KHÓA"} trần quyền toàn cục cho "${CAPABILITY_LABELS[cap]}" (${cap})?`);
+    return confirmView("tgp", nonce, `🔒 Xác nhận ${opening ? "MỞ" : "KHÓA"} giới hạn chung cho quyền "${CAPABILITY_LABELS[cap]}"?`);
   }
   if (owner && data.startsWith("tgp:pt:")) {
     const code = data.slice("tgp:pt:".length);
     const defaults = await getGlobalDefaults(env.LLM_USAGE_DB);
-    const map: Record<string, [string, string]> = {
-      s: ["default_shared_context_mode", defaults.sharedContextMode === "reply_and_thread" ? "off" : "reply_and_thread"],
-      v: ["default_vision_enabled", defaults.visionEnabled ? "0" : "1"],
-      c: ["default_code_file_enabled", defaults.codeFileEnabled ? "0" : "1"],
+    const map: Record<string, [string, string, string]> = {
+      s: ["default_shared_context_mode", defaults.sharedContextMode === "reply_and_thread" ? "off" : "reply_and_thread", "Mặc định hiểu nhiều người chat"],
+      v: ["default_vision_enabled", defaults.visionEnabled ? "0" : "1", "Mặc định đọc hình ảnh"],
+      c: ["default_code_file_enabled", defaults.codeFileEnabled ? "0" : "1", "Mặc định gửi code thành tệp"],
     };
     const entry = map[code];
-    if (!entry) { await answerCb("Chính sách không hợp lệ."); return null; }
+    if (!entry) { await answerCb("Cài đặt không hợp lệ."); return null; }
     const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "update_global_default", entry[0], { key: entry[0], value: entry[1] });
     await answerCb("Mở xác nhận.");
-    return confirmView("tgp", nonce, `Xác nhận đổi mặc định toàn cục ${entry[0]} → ${entry[1]}?`);
+    const nextState = entry[1] === "1" || entry[1] === "reply_and_thread" ? "BẬT" : "TẮT";
+    return confirmView("tgp", nonce, `Xác nhận đổi "${entry[2]}" sang ${nextState}?`);
   }
   if (owner && data === "tgp:st") {
-    const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "cleanup_stuck", "global", {});
+    const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "cleanup_stuck", GLOBAL_TG, {});
     await answerCb("Mở xác nhận.");
-    return confirmView("tgp", nonce, "🧹 Xác nhận dọn các job bị kẹt quá lease và giải phóng lock hết hạn?");
+    return confirmView("tgp", nonce, "🧹 Xác nhận gỡ các câu hỏi bị kẹt trên Telegram?");
   }
 
-  // Server/Group inventory filter, detail, AI toggle, block
-  const sfMatch = data.match(/^(?:tgp|tga):sf:(a|d|t|p):(\d{1,4})$/);
+  // Telegram Group inventory filter, detail, AI / Memory / Shared toggles, block
+  const sfMatch = data.match(/^(?:tgp|tga):sf:(a|o|p):(\d{1,4})$/);
   if (sfMatch) {
     if (allowedTabs && !allowedTabs.has("sv")) { await answerCb("Thiếu quyền xem nhóm."); return null; }
     await answerCb("Đã lọc.");
     return renderTgServersTab(env, {
-      filter: sfMatch[1] as "a" | "d" | "t" | "p",
+      filter: sfMatch[1] as "a" | "o" | "p",
       page: Number(sfMatch[2]),
       prefix,
       allowedScopes: mgrInfo?.profile.allowedScopes,
       allowedTabs,
     });
   }
-  const svMatch = data.match(/^(?:tgp|tga):sv:((?:tg:)?-?\d{1,20})$/);
+  const svMatch = data.match(/^(?:tgp|tga):sv:(tg:-\d{1,20})$/);
   if (svMatch) {
     const scopeId = svMatch[1];
     if (!owner && (!allowedTabs?.has("sv") || !scopeAllowed(mgrInfo!.profile.allowedScopes, scopeId))) {
-      await answerCb("Nhóm ngoài phạm vi quản lí."); return null;
+      await answerCb("Nhóm nằm ngoài phạm vi quản lý của bạn."); return null;
     }
-    const [canAi, canQuota] = await Promise.all([
+    const [canAi, canMemory, canFeatures, canQuota] = await Promise.all([
       tgActorHasCapability(env, actorId, "manage_guild_ai", scopeId),
+      tgActorHasCapability(env, actorId, "manage_guild_memory", scopeId),
+      tgActorHasCapability(env, actorId, "manage_ai_features", scopeId),
       tgActorHasCapability(env, actorId, "manage_quota_policy", scopeId),
     ]);
     await answerCb("Mở chi tiết nhóm.");
-    return renderTgServerDetail(env, scopeId, { owner, canAi, canQuota, prefix, allowedTabs });
+    return renderTgServerDetail(env, scopeId, { owner, canAi, canMemory, canFeatures, canQuota, prefix, allowedTabs });
   }
-  const saMatch = data.match(/^(?:tgp|tga):sa:((?:tg:)?-?\d{1,20})$/);
+  const saMatch = data.match(/^(?:tgp|tga):sa:(tg:-\d{1,20})$/);
   if (saMatch) {
     const scopeId = saMatch[1];
     if (!await tgActorHasCapability(env, actorId, "manage_guild_ai", scopeId)) {
@@ -1758,22 +1900,41 @@ export async function handleTgExtendedCallback(
     const nextAi = cur?.ai_enabled === 0 ? 1 : 0;
     const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "srv_toggle_ai", scopeId, { ai_enabled: nextAi });
     await answerCb("Mở xác nhận.");
-    return confirmView(prefix, nonce, `Xác nhận ${nextAi ? "BẬT" : "TẮT"} AI cho nhóm ${scopeId}?`);
+    return confirmView(prefix, nonce, `Xác nhận ${nextAi ? "BẬT" : "TẮT"} AI cho nhóm ${scopeId.slice(3)}?`);
+  }
+  const smMatch = data.match(/^(?:tgp|tga):(sm|sh):(tg:-\d{1,20})$/);
+  if (smMatch) {
+    const [, kind, scopeId] = smMatch;
+    if (!await tgActorHasCapability(env, actorId, "manage_guild_memory", scopeId)) {
+      await answerCb("Bạn không có quyền chỉnh trí nhớ nhóm này."); return null;
+    }
+    const cur = await env.LLM_USAGE_DB.prepare("SELECT memory_enabled, shared_context_mode FROM bot_ai_settings WHERE scope_id = ?").bind(scopeId)
+      .first<{ memory_enabled?: number; shared_context_mode?: string }>();
+    if (kind === "sm") {
+      const nextMem = cur?.memory_enabled === 1 ? 0 : 1;
+      const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "srv_toggle_mem", scopeId, { memory_enabled: nextMem });
+      await answerCb("Mở xác nhận.");
+      return confirmView(prefix, nonce, `Xác nhận ${nextMem ? "BẬT" : "TẮT"} trí nhớ 24 giờ cho nhóm ${scopeId.slice(3)}?`);
+    }
+    const nextShared = cur?.shared_context_mode === "reply_and_thread" ? "off" : "reply_and_thread";
+    const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "srv_toggle_shared", scopeId, { shared_context_mode: nextShared });
+    await answerCb("Mở xác nhận.");
+    return confirmView(prefix, nonce, `Xác nhận ${nextShared === "reply_and_thread" ? "BẬT" : "TẮT"} chế độ hiểu nhiều người chat cho nhóm ${scopeId.slice(3)}?`);
   }
   if (owner && data.startsWith("tgp:sb:")) {
     const scopeId = data.slice("tgp:sb:".length);
-    if (!validScopeId(scopeId)) { await answerCb("Nhóm không hợp lệ."); return null; }
+    if (!validTgScopeId(scopeId)) { await answerCb("Nhóm Telegram không hợp lệ."); return null; }
     const cur = await env.LLM_USAGE_DB.prepare("SELECT blocked FROM bot_ai_settings WHERE scope_id = ?").bind(scopeId).first<{ blocked: number }>();
     const nextBlocked = cur?.blocked === 1 ? 0 : 1;
     const nonce = await createTgPanelAction(env.LLM_USAGE_DB, actorKey, "srv_block", scopeId, { blocked: nextBlocked });
     await answerCb("Mở xác nhận.");
-    return confirmView("tgp", nonce, `Xác nhận ${nextBlocked ? "CHẶN VĨNH VIỄN" : "BỎ CHẶN"} nhóm ${scopeId}?`);
+    return confirmView("tgp", nonce, `Xác nhận ${nextBlocked ? "CHẶN HOÀN TOÀN" : "BỎ CHẶN"} nhóm ${scopeId.slice(3)}?`);
   }
 
   // Audit pagination
   const auMatch = data.match(/^(?:tgp|tga):au:(\d{1,4})$/);
   if (auMatch) {
-    if (allowedTabs && !allowedTabs.has("au")) { await answerCb("Thiếu quyền xem audit."); return null; }
+    if (allowedTabs && !allowedTabs.has("au")) { await answerCb("Thiếu quyền xem lịch sử."); return null; }
     await answerCb("Đã cập nhật.");
     return renderTgAuditTab(env, { page: Number(auMatch[1]), prefix, allowedTabs, includeOwnerAudit: owner });
   }
