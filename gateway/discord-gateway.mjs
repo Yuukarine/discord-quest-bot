@@ -204,13 +204,63 @@ export const fetchGatewayBootstrap = async ({ workerUrl, sharedSecret, fetcher =
   return data;
 };
 
-export const gatewayClientOptions = () => ({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages],
-  partials: [Partials.Channel],
-  // The Gateway is transport only. Do not keep server history in Node memory.
-  makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0 }),
-  allowedMentions: { parse: [] },
-});
+export function extractDiscordTargets(message, botUserId) {
+  const seenIds = new Set();
+  const targets = [];
+  const addTarget = (user, source) => {
+    if (!user || !SNOWFLAKE_RE.test(String(user.id ?? ""))) return;
+    const id = String(user.id);
+    if (id === String(botUserId) || seenIds.has(id) || targets.length >= 10) return;
+    seenIds.add(id);
+    const username = sanitizeSpeakerName(user.username || "");
+    const displayName = sanitizeSpeakerName(user.displayName || user.globalName || "");
+    targets.push({
+      id,
+      ...(username ? { username } : {}),
+      ...(displayName ? { displayName } : {}),
+      source,
+    });
+  };
+  const mentioned = message?.mentions?.users;
+  const list = mentioned
+    ? (typeof mentioned.values === "function" ? [...mentioned.values()] : Array.isArray(mentioned) ? mentioned : Object.values(mentioned))
+    : [];
+  for (const user of list) addTarget(user, "mention");
+  if (message?.mentions?.repliedUser) addTarget(message.mentions.repliedUser, "reply");
+  return targets;
+}
+
+export const deliverAntiSpamToWorker = async ({ body, workerUrl, sharedSecret, fetcher = fetch }) => {
+  try {
+    const timestamp = String(Math.floor(Date.now() / 1_000));
+    const response = await fetcher(new URL("/gateway/antispam", workerUrl), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Gateway-Timestamp": timestamp,
+        "X-Gateway-Signature": signGatewayRequest(sharedSecret, timestamp, body),
+      },
+      body,
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+    await response?.body?.cancel?.().catch?.(() => undefined);
+  } catch { /* best effort */ }
+};
+
+export const gatewayClientOptions = (env = {}) => {
+  const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages];
+  if (env?.ENABLE_MESSAGE_CONTENT_INTENT === "1") {
+    intents.push(GatewayIntentBits.MessageContent);
+  }
+  return {
+    intents,
+    partials: [Partials.Channel],
+    // The Gateway is transport only. Do not keep server history in Node memory.
+    makeCache: Options.cacheWithLimits({ ...Options.DefaultMakeCacheSettings, MessageManager: 0 }),
+    allowedMentions: { parse: [] },
+  };
+};
 
 // Disabled by default so Render Free shared-IP Cloudflare 429 Retry-After waits (often 3-10m)
 // complete cleanly without killing the process into a 502 crash loop. Set GATEWAY_LOGIN_TIMEOUT_MS > 0 to enforce a hard cutoff.
@@ -219,6 +269,7 @@ export const DEFAULT_LOGIN_TIMEOUT_MS = 0;
 export const startGateway = (env = process.env, {
   createClient = (options) => new Client(options),
   deliver = deliverToWorker,
+  deliverAntiSpam = deliverAntiSpamToWorker,
   bootstrap = fetchGatewayBootstrap,
   typing = sendTyping,
   processSignals = process,
@@ -243,7 +294,7 @@ export const startGateway = (env = process.env, {
     return { ready: Promise.resolve(), isReady: () => false, async shutdown() {} };
   }
 
-  const client = createClient(gatewayClientOptions());
+  const client = createClient(gatewayClientOptions(env));
   const seen = new Set();
   const pending = new Set();
   const typingTimers = new Set();
@@ -291,7 +342,27 @@ export const startGateway = (env = process.env, {
     };
     if (message.system || shouldIgnoreDiscordMessage(normalized, botUserId) || typeof message.content !== "string") return;
     const mentionCheck = message.guildId ? extractMentionPrompt(message.content, botUserId) : message.content.trim();
-    if (mentionCheck === null || seen.has(message.id)) return;
+    if (mentionCheck === null) {
+      if (env.ENABLE_MESSAGE_CONTENT_INTENT === "1" && message.guildId && message.content.trim() && pending.size < MAX_PENDING_DELIVERIES && !seen.has(message.id)) {
+        seen.add(message.id);
+        if (seen.size > 1_000) seen.delete(seen.values().next().value);
+        const spamTask = deliverAntiSpam({
+          body: JSON.stringify({
+            messageId: message.id,
+            channelId: message.channelId,
+            guildId: message.guildId,
+            userId: message.author.id,
+            text: message.content.slice(0, 2000),
+          }),
+          workerUrl,
+          sharedSecret,
+        });
+        pending.add(spamTask);
+        void Promise.resolve(spamTask).finally(() => pending.delete(spamTask));
+      }
+      return;
+    }
+    if (seen.has(message.id)) return;
     const rawPrompt = message.guildId
       ? resolveInPlaceMentions(message.content, botUserId, message.mentions?.users)
       : message.content.trim();
@@ -312,6 +383,8 @@ export const startGateway = (env = process.env, {
     const speakerName = sanitizeSpeakerName(
       message.member?.displayName || message.author?.globalName || message.author?.username || "",
     );
+    const senderUsername = sanitizeSpeakerName(message.author?.username || "");
+    const targets = message.guildId ? extractDiscordTargets(message, botUserId) : [];
     seen.add(message.id);
     // Keep only replay IDs, never prompt/output history. Worker is the durable dedupe authority.
     if (seen.size > 1_000) seen.delete(seen.values().next().value);
@@ -335,6 +408,8 @@ export const startGateway = (env = process.env, {
           ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(isThread ? { isThread: true } : {}),
           ...(speakerName ? { speakerName } : {}),
+          ...(senderUsername ? { senderUsername } : {}),
+          ...(targets.length ? { targets } : {}),
         };
         const body = JSON.stringify(payload);
         await deliver({ body, workerUrl, sharedSecret });

@@ -227,7 +227,7 @@ async function buildWebAppState(
     canViewGroups
       ? db.batch([
         db.prepare(
-          `SELECT scope_id, ai_enabled, memory_enabled, shared_context_mode, vision_enabled, code_file_enabled, daily_quota_override, blocked
+          `SELECT scope_id, ai_enabled, memory_enabled, shared_context_mode, vision_enabled, code_file_enabled, nl_moderation_enabled, antispam_enabled, daily_quota_override, blocked
            FROM bot_ai_settings WHERE scope_id LIKE 'tg:-%'`,
         ),
         db.prepare(
@@ -325,6 +325,8 @@ async function buildWebAppState(
     sharedContextMode: SharedContextMode;
     visionEnabled: boolean;
     codeFileEnabled: boolean;
+    nlModerationEnabled: boolean;
+    antispamEnabled: boolean;
     dailyQuotaLimit: number;
     usedToday: number;
     jobs48h: number;
@@ -347,6 +349,8 @@ async function buildWebAppState(
       shared_context_mode?: string;
       vision_enabled?: number;
       code_file_enabled?: number;
+      nl_moderation_enabled?: number;
+      antispam_enabled?: number;
       daily_quota_override?: number | null;
       blocked?: number;
     }>();
@@ -359,6 +363,8 @@ async function buildWebAppState(
       shared_context_mode?: string;
       vision_enabled?: number;
       code_file_enabled?: number;
+      nl_moderation_enabled?: number;
+      antispam_enabled?: number;
       daily_quota_override?: number | null;
       blocked?: number;
     }>) {
@@ -406,6 +412,8 @@ async function buildWebAppState(
           sharedContextMode: (c ? (c.shared_context_mode === "reply_and_thread" ? "reply_and_thread" : "off") : defaults.sharedContextMode) as SharedContextMode,
           visionEnabled: c ? c.vision_enabled !== 0 : defaults.visionEnabled,
           codeFileEnabled: c ? c.code_file_enabled !== 0 : defaults.codeFileEnabled,
+          nlModerationEnabled: c?.nl_moderation_enabled === 1,
+          antispamEnabled: c?.antispam_enabled === 1,
           dailyQuotaLimit: typeof c?.daily_quota_override === "number" ? c.daily_quota_override : DAILY_REQUEST_LIMIT,
           usedToday: usageMap.get(scopeId) ?? 0,
           jobs48h: jobsMap.get(scopeId) ?? 0,
@@ -756,6 +764,8 @@ export async function handleTelegramWebAppApi(
         shared_context_mode?: string;
         vision_enabled?: number;
         code_file_enabled?: number;
+        nl_moderation_enabled?: number;
+        antispam_enabled?: number;
         daily_quota_override?: number | null;
       }>();
       if (!cur) return apiJson({ ok: false, error: "Không đọc được cài đặt nhóm." }, 500);
@@ -765,6 +775,8 @@ export async function handleTelegramWebAppApi(
       let sharedMode: SharedContextMode = cur.shared_context_mode === "reply_and_thread" ? "reply_and_thread" : "off";
       let visionEnabled = cur.vision_enabled === 0 ? 0 : 1;
       let codeFileEnabled = cur.code_file_enabled === 0 ? 0 : 1;
+      let nlModEnabled = cur.nl_moderation_enabled === 1 ? 1 : 0;
+      let antispamEnabled = cur.antispam_enabled === 1 ? 1 : 0;
       let quotaOverride = cur.daily_quota_override ?? null;
       const changed: string[] = [];
 
@@ -807,6 +819,26 @@ export async function handleTelegramWebAppApi(
           changed.push(next ? "Tệp code:Bật" : "Tệp code:Tắt");
         }
       }
+      if (typeof body.nlModerationEnabled === "boolean") {
+        const next = body.nlModerationEnabled ? 1 : 0;
+        if (next !== nlModEnabled) {
+          if (!hasCap("manage_ai_features") && !hasCap("manage_guild_ai")) {
+            return apiJson({ ok: false, error: "Bạn chưa được cấp quyền bật/tắt AI quản trị ngôn ngữ tự nhiên." }, 403);
+          }
+          nlModEnabled = next;
+          changed.push(next ? "AI Quản trị:Bật" : "AI Quản trị:Tắt");
+        }
+      }
+      if (typeof body.antispamEnabled === "boolean") {
+        const next = body.antispamEnabled ? 1 : 0;
+        if (next !== antispamEnabled) {
+          if (!hasCap("manage_ai_features") && !hasCap("manage_guild_ai")) {
+            return apiJson({ ok: false, error: "Bạn chưa được cấp quyền bật/tắt Anti-Spam nhóm." }, 403);
+          }
+          antispamEnabled = next;
+          changed.push(next ? "Anti-Spam:Bật" : "Anti-Spam:Tắt");
+        }
+      }
       if (body.dailyQuotaLimit !== undefined) {
         const q = Number(body.dailyQuotaLimit);
         if (!Number.isInteger(q) || q < 1 || q > DAILY_REQUEST_LIMIT) {
@@ -822,9 +854,9 @@ export async function handleTelegramWebAppApi(
       if (changed.length > 0) {
         await db.prepare(
           `UPDATE bot_ai_settings
-           SET ai_enabled = ?, memory_enabled = ?, shared_context_mode = ?, vision_enabled = ?, code_file_enabled = ?, daily_quota_override = ?, version = version + 1
+           SET ai_enabled = ?, memory_enabled = ?, shared_context_mode = ?, vision_enabled = ?, code_file_enabled = ?, nl_moderation_enabled = ?, antispam_enabled = ?, daily_quota_override = ?, version = version + 1
            WHERE scope_id = ?`,
-        ).bind(aiEnabled, memoryEnabled, sharedMode, visionEnabled, codeFileEnabled, quotaOverride, scopeId).run();
+        ).bind(aiEnabled, memoryEnabled, sharedMode, visionEnabled, codeFileEnabled, nlModEnabled, antispamEnabled, quotaOverride, scopeId).run();
         await recordAudit(db, actorKey, "update_group_settings", scopeId, changed.join(", "));
       }
 

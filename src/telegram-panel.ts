@@ -976,6 +976,8 @@ interface TgSettingsDraft {
   shared_context_mode?: string;
   vision_enabled?: number;
   code_file_enabled?: number;
+  nl_moderation_enabled?: number;
+  antispam_enabled?: number;
   revision: number;
   expires_at: number;
   consumed_at: number | null;
@@ -995,6 +997,8 @@ function renderTgSettingsDraft(d: TgSettingsDraft, caps: { ai: boolean; memory: 
   const sharedOn = d.shared_context_mode === "reply_and_thread";
   const visionOn = d.vision_enabled !== 0;
   const codeFileOn = d.code_file_enabled !== 0;
+  const nlModOn = d.nl_moderation_enabled === 1;
+  const antispamOn = d.antispam_enabled === 1;
   const suffix = `${d.nonce}:${d.revision}`;
 
   const row1: TgButton[] = [];
@@ -1008,6 +1012,11 @@ function renderTgSettingsDraft(d: TgSettingsDraft, caps: { ai: boolean; memory: 
     row2.push({ text: `Đọc ảnh: ${visionOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:v:${suffix}` });
     row2.push({ text: `Tệp code: ${codeFileOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:f:${suffix}` });
   }
+  const row3: TgButton[] = [];
+  if (caps.features || caps.ai) {
+    row3.push({ text: `AI Quản trị: ${nlModOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:n:${suffix}` });
+    row3.push({ text: `Anti-Spam: ${antispamOn ? "🟢 Bật" : "⬜ Tắt"}`, callback_data: `tgset:p:${suffix}` });
+  }
 
   return {
     text: [
@@ -1017,6 +1026,7 @@ function renderTgSettingsDraft(d: TgSettingsDraft, caps: { ai: boolean; memory: 
       `• Trí nhớ nhóm (thành viên tự bật bằng /memory on): ${d.memory_enabled ? "Đang bật" : "Đang tắt"}`,
       `• Hiểu nhiều người cùng trò chuyện (Reply & Chủ đề): ${sharedOn ? "Đang bật" : "Đang tắt (1-1)"}`,
       `• Đọc hình ảnh: ${visionOn ? "Đang bật" : "Đang tắt"} · Tự gửi code thành tệp: ${codeFileOn ? "Đang bật" : "Đang tắt"}`,
+      `• AI Quản trị (ngôn ngữ tự nhiên): ${nlModOn ? "Đang bật" : "Đang tắt"} · Anti-Spam tự động: ${antispamOn ? "Đang bật" : "Đang tắt"}`,
       "",
       "Bản nháp riêng (hết hạn sau 15 phút) — thay đổi chỉ áp dụng khi bạn bấm ✅ Lưu.",
     ].join("\n"),
@@ -1024,6 +1034,7 @@ function renderTgSettingsDraft(d: TgSettingsDraft, caps: { ai: boolean; memory: 
       inline_keyboard: [
         ...(row1.length ? [row1] : []),
         ...(row2.length ? [row2] : []),
+        ...(row3.length ? [row3] : []),
         [
           { text: "✅ Lưu cài đặt", callback_data: `tgset:s:${suffix}` },
           { text: "🔄 Tải lại", callback_data: `tgset:r:${suffix}` },
@@ -1044,21 +1055,24 @@ async function openTgSettingsDraft(env: Env, tgActorId: string, scopeId: string)
   await env.LLM_USAGE_DB.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES (?)").bind(scopeId).run();
   const cur = await env.LLM_USAGE_DB.prepare("SELECT * FROM bot_ai_settings WHERE scope_id = ?").bind(scopeId).first<{
     ai_enabled: number; memory_enabled: number; allowed_channels: string;
-    shared_context_mode?: string; vision_enabled?: number; code_file_enabled?: number; version: number;
+    shared_context_mode?: string; vision_enabled?: number; code_file_enabled?: number;
+    nl_moderation_enabled?: number; antispam_enabled?: number; version: number;
   }>();
   if (!cur) return { text: "Không đọc được cài đặt của nhóm." };
   const key = nonceHex();
   const shared: SharedContextMode = cur.shared_context_mode === "reply_and_thread" ? "reply_and_thread" : "off";
   const vision = cur.vision_enabled === 0 ? 0 : 1;
   const codeFile = cur.code_file_enabled === 0 ? 0 : 1;
+  const nlMod = cur.nl_moderation_enabled === 1 ? 1 : 0;
+  const antispam = cur.antispam_enabled === 1 ? 1 : 0;
   await env.LLM_USAGE_DB.batch([
     env.LLM_USAGE_DB.prepare("DELETE FROM bot_settings_drafts WHERE expires_at <= ? OR consumed_at IS NOT NULL").bind(now),
     env.LLM_USAGE_DB.prepare(
       `INSERT INTO bot_settings_drafts(
          nonce, actor_id, scope_id, expected_version, ai_enabled, memory_enabled, allowed_channels,
-         shared_context_mode, vision_enabled, code_file_enabled, expires_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(key, actorKey, scopeId, cur.version, cur.ai_enabled, cur.memory_enabled, cur.allowed_channels, shared, vision, codeFile, now + SETTINGS_DRAFT_TTL_MS),
+         shared_context_mode, vision_enabled, code_file_enabled, nl_moderation_enabled, antispam_enabled, expires_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(key, actorKey, scopeId, cur.version, cur.ai_enabled, cur.memory_enabled, cur.allowed_channels, shared, vision, codeFile, nlMod, antispam, now + SETTINGS_DRAFT_TTL_MS),
   ]);
   return renderTgSettingsDraft({
     nonce: key,
@@ -1070,6 +1084,8 @@ async function openTgSettingsDraft(env: Env, tgActorId: string, scopeId: string)
     shared_context_mode: shared,
     vision_enabled: vision,
     code_file_enabled: codeFile,
+    nl_moderation_enabled: nlMod,
+    antispam_enabled: antispam,
     revision: 0,
     expires_at: now + SETTINGS_DRAFT_TTL_MS,
     consumed_at: null,
@@ -1489,7 +1505,7 @@ export async function handleTgExtendedCallback(
   }
 
   // 2. Group /settings inline panel callbacks
-  const setMatch = data.match(/^tgset:(a|m|h|v|f|s|x|r):([0-9a-f]{32}):(\d{1,6})$/);
+  const setMatch = data.match(/^tgset:(a|m|h|v|f|n|p|s|x|r):([0-9a-f]{32}):(\d{1,6})$/);
   if (setMatch) {
     if (isDM) { await answerCb("/settings chỉ dùng trong nhóm."); return null; }
     const [, act, key, revStr] = setMatch;
@@ -1518,6 +1534,7 @@ export async function handleTgExtendedCallback(
     if (act === "s") {
       const live = await env.LLM_USAGE_DB.prepare("SELECT * FROM bot_ai_settings WHERE scope_id = ?").bind(scope).first<{
         ai_enabled: number; memory_enabled: number; shared_context_mode?: string; vision_enabled?: number; code_file_enabled?: number;
+        nl_moderation_enabled?: number; antispam_enabled?: number;
       }>();
       if (live) {
         if (d.ai_enabled !== live.ai_enabled && !caps.ai) { await answerCb("Thiếu quyền bật/tắt AI."); return null; }
@@ -1527,16 +1544,21 @@ export async function handleTgExtendedCallback(
         if (((d.vision_enabled ?? 1) !== (live.vision_enabled ?? 1) || (d.code_file_enabled ?? 1) !== (live.code_file_enabled ?? 1)) && !caps.features) {
           await answerCb("Thiếu quyền đọc ảnh/tệp code."); return null;
         }
+        if ((((d.nl_moderation_enabled ?? 0) !== (live.nl_moderation_enabled ?? 0)) || ((d.antispam_enabled ?? 0) !== (live.antispam_enabled ?? 0))) && !(caps.features || caps.ai)) {
+          await answerCb("Thiếu quyền bật/tắt AI Quản trị hoặc Anti-Spam."); return null;
+        }
       }
       const shared: SharedContextMode = d.shared_context_mode === "reply_and_thread" ? "reply_and_thread" : "off";
       const vision = d.vision_enabled === 0 ? 0 : 1;
       const codeFile = d.code_file_enabled === 0 ? 0 : 1;
+      const nlMod = d.nl_moderation_enabled === 1 ? 1 : 0;
+      const antispam = d.antispam_enabled === 1 ? 1 : 0;
       const res = await env.LLM_USAGE_DB.batch([
         env.LLM_USAGE_DB.prepare(
           `UPDATE bot_ai_settings
-           SET ai_enabled = ?, memory_enabled = ?, shared_context_mode = ?, vision_enabled = ?, code_file_enabled = ?, version = version + 1, update_nonce = ?
+           SET ai_enabled = ?, memory_enabled = ?, shared_context_mode = ?, vision_enabled = ?, code_file_enabled = ?, nl_moderation_enabled = ?, antispam_enabled = ?, version = version + 1, update_nonce = ?
            WHERE scope_id = ? AND version = ? AND (? = 1 OR EXISTS(SELECT 1 FROM bot_managers WHERE user_id = ?)) AND EXISTS(SELECT 1 FROM bot_settings_drafts WHERE ${where})`,
-        ).bind(d.ai_enabled, d.memory_enabled, shared, vision, codeFile, d.nonce, scope, d.expected_version, owner ? 1 : 0, actorKey, ...args),
+        ).bind(d.ai_enabled, d.memory_enabled, shared, vision, codeFile, nlMod, antispam, d.nonce, scope, d.expected_version, owner ? 1 : 0, actorKey, ...args),
         env.LLM_USAGE_DB.prepare(
           `INSERT INTO bot_settings_audit(actor_id, scope_id, version, created_at)
            SELECT ?, scope_id, version, ? FROM bot_ai_settings WHERE scope_id = ? AND update_nonce = ?
@@ -1561,6 +1583,8 @@ export async function handleTgExtendedCallback(
       h: ["shared_context_mode", d.shared_context_mode === "reply_and_thread" ? "off" : "reply_and_thread", caps.memory],
       v: ["vision_enabled", d.vision_enabled === 0 ? 1 : 0, caps.features],
       f: ["code_file_enabled", d.code_file_enabled === 0 ? 1 : 0, caps.features],
+      n: ["nl_moderation_enabled", d.nl_moderation_enabled === 1 ? 0 : 1, caps.features || caps.ai],
+      p: ["antispam_enabled", d.antispam_enabled === 1 ? 0 : 1, caps.features || caps.ai],
     };
     const [col, val, allowed] = colMap[act];
     if (!allowed) { await answerCb("Chủ bot chưa mở quyền chỉnh mục này cho bạn."); return null; }

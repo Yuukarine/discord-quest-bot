@@ -18,6 +18,8 @@ import { sanitizeDiscordAudioRef } from "./voice";
 import { deleteKnowledgeEntry, listKnowledgeEntries, upsertKnowledgeEntry } from "./knowledge-base";
 import { V2_ACCENT, v2Container, v2InteractionResponse, v2Separator, v2Text } from "./discord-v2";
 import { hasCapability } from "./permissions";
+import { checkAndEnforceAntiSpam } from "./antispam";
+import { handleNLConfirmationInteraction, type NLTargetRef } from "./nl-moderation";
 
 export type { Env } from "./llm-queue";
 const SECURITY_HEADERS = {
@@ -32,6 +34,29 @@ const reply = (content: string) => json({ type: 4, data: { content, flags: 64, a
 const snowflake = (x: unknown): x is string => typeof x === "string" && /^\d{1,20}$/.test(x);
 const limitedMessage = (limit: number) =>
   `Server đã đạt giới hạn ${limit.toLocaleString("vi-VN")} request AI hôm nay. Giới hạn đặt lại lúc 00:00 giờ Việt Nam; chủ bot và người quản lí được miễn quota.`;
+
+function sanitizeDiscordTargets(raw: unknown): NLTargetRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NLTargetRef[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= 10 || !item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    if (!snowflake(obj.id) || seen.has(obj.id)) continue;
+    seen.add(obj.id);
+    const source = obj.source === "reply" ? "reply" : "mention";
+    const clean = (v: unknown) => typeof v === "string" ? v.replace(/[\r\n\t\[\]<>@#`]/g, " ").replace(/\s+/g, " ").trim().slice(0, 32) : "";
+    const username = clean(obj.username);
+    const displayName = clean(obj.displayName);
+    out.push({
+      id: obj.id,
+      ...(username ? { username } : {}),
+      ...(displayName ? { displayName } : {}),
+      source,
+    });
+  }
+  return out;
+}
 
 export function configurationReady(env: Env): boolean {
   if (env.GATEWAY_SHARED_SECRET !== undefined && !validGatewaySecret(env.GATEWAY_SHARED_SECRET)) return false;
@@ -86,8 +111,8 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
           env.LLM_USAGE_DB.prepare("SELECT id FROM bot_admin_actions LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT id FROM bot_guild_audit LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT nonce FROM bot_panel_confirmations LIMIT 1"),
-          env.LLM_USAGE_DB.prepare("SELECT scope_id, shared_context_mode, vision_enabled, code_file_enabled, daily_quota_override, blocked FROM bot_ai_settings LIMIT 1"),
-          env.LLM_USAGE_DB.prepare("SELECT nonce, shared_context_mode, vision_enabled, code_file_enabled FROM bot_settings_drafts LIMIT 1"),
+          env.LLM_USAGE_DB.prepare("SELECT scope_id, shared_context_mode, vision_enabled, code_file_enabled, nl_moderation_enabled, antispam_enabled, daily_quota_override, blocked FROM bot_ai_settings LIMIT 1"),
+          env.LLM_USAGE_DB.prepare("SELECT nonce, shared_context_mode, vision_enabled, code_file_enabled, nl_moderation_enabled, antispam_enabled FROM bot_settings_drafts LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT actor_id FROM bot_settings_audit LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT session_key FROM ai_conversations LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT session_key, speaker_id, speaker_label FROM ai_conversation_turns LIMIT 1"),
@@ -99,6 +124,9 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
           env.LLM_USAGE_DB.prepare("SELECT id FROM bot_panel_audit LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT entity_id FROM bot_directory_labels LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT id FROM bot_knowledge_base LIMIT 1"),
+          env.LLM_USAGE_DB.prepare("SELECT nonce FROM bot_nl_mod_confirmations LIMIT 1"),
+          env.LLM_USAGE_DB.prepare("SELECT id FROM bot_moderation_audit LIMIT 1"),
+          env.LLM_USAGE_DB.prepare("SELECT scope_id FROM bot_antispam_counters LIMIT 1"),
         ]);
         return json({ status: "ready" });
       } catch { return json({ status: "not_ready" }, 503); }
@@ -176,6 +204,48 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
         return new Response("Upstream unavailable", { status: 502 });
       }
     }
+    if (path === "/gateway/antispam") {
+      let spamBody: string;
+      try { spamBody = await boundedBody(request, 8_192); } catch { return new Response("Payload Too Large", { status: 413 }); }
+      const ok = await verifyGatewayRequest(
+        env.GATEWAY_SHARED_SECRET,
+        request.headers.get(GATEWAY_TIMESTAMP_HEADER),
+        request.headers.get(GATEWAY_SIGNATURE_HEADER),
+        spamBody,
+      );
+      if (!ok) return new Response("Unauthorized", { status: 401 });
+      let spamData: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(spamBody);
+        if (!parsed || typeof parsed !== "object") throw new Error();
+        spamData = parsed as Record<string, unknown>;
+      } catch {
+        return new Response("Invalid JSON", { status: 400 });
+      }
+      const gId = spamData.guildId;
+      const cId = spamData.channelId;
+      const mId = spamData.messageId;
+      const uId = spamData.userId;
+      const txt = typeof spamData.text === "string" ? spamData.text : "";
+      if (!snowflake(gId) || !snowflake(cId) || !snowflake(mId) || !snowflake(uId) || !txt.trim()) {
+        return new Response("Invalid request", { status: 400 });
+      }
+      try {
+        const t = await userTier(env, env.LLM_USAGE_DB, uId);
+        const result = await checkAndEnforceAntiSpam(env, env.LLM_USAGE_DB, {
+          platform: "discord",
+          scopeId: gId,
+          chatId: cId,
+          messageId: mId,
+          userId: uId,
+          userTier: t,
+          text: txt,
+        }, dependencies.fetch ?? fetch);
+        return json({ ok: true, ...result });
+      } catch {
+        return json({ ok: false }, 503);
+      }
+    }
     if (path !== "/" && path !== "/gateway/messages") return new Response("Not Found", { status: 404 });
     let body: string;
     try { body = await boundedBody(request); } catch { return new Response("Payload Too Large", { status: 413 }); }
@@ -192,6 +262,40 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
     if (!gateway) {
       const command = data.type === 2 ? data.data?.name : undefined;
       const component = typeof data.data?.custom_id === "string" ? data.data.custom_id : "";
+      const nlModMatch = data.type === 3 ? component.match(/^nlmod:(confirm|cancel):([0-9a-f]{32})$/) : null;
+      if (nlModMatch) {
+        if (!snowflake(data.guild_id) || !snowflake(data.member?.user?.id) || data.user) {
+          return reply("Xác nhận quản trị AI chỉ dùng trong server Discord.");
+        }
+        if (!snowflake(data.application_id) || typeof data.token !== "string" || !data.token || data.token.length > 512) {
+          return new Response("Invalid interaction target", { status: 400 });
+        }
+        const [, decision, nonce] = nlModMatch;
+        const actorId = String(data.member.user.id);
+        const guildId = String(data.guild_id);
+        const channelId = snowflake(data.channel_id) ? String(data.channel_id) : guildId;
+        _ctx.waitUntil((async () => {
+          try {
+            const actorTier = await userTier(env, env.LLM_USAGE_DB, actorId);
+            const res = await handleNLConfirmationInteraction(env, env.LLM_USAGE_DB, {
+              platform: "discord",
+              scopeId: guildId,
+              channelId,
+              actorId,
+              actorTier,
+              action: decision as "confirm" | "cancel",
+              nonce,
+            }, fetcher);
+            await editWebhookPayload(data.application_id, data.token, {
+              content: res.text,
+              allowed_mentions: { parse: [] },
+            }, fetcher);
+          } catch {
+            console.error(JSON.stringify({ component: "nl-moderation", category: "discord_confirm_failed" }));
+          }
+        })());
+        return json({ type: 5, data: { flags: 64 } });
+      }
       const admin = command === "moderate" || command === "automod" || ([3, 5].includes(data.type) && /^(?:moderate|automod):/.test(component));
       if (admin) {
         if (!snowflake(data.guild_id) || !snowflake(data.member?.user?.id) || data.user) return reply("Thao tác quản trị server chỉ dùng trong server, không dùng qua DM.");
@@ -367,6 +471,14 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
       ? rawSpeaker.replace(/[\r\n\t\[\]<>@#`]/g, " ").replace(/\s+/g, " ").trim().slice(0, 32) || undefined
       : undefined;
 
+    const rawSenderUser = gateway
+      ? (typeof data.senderUsername === "string" ? data.senderUsername : undefined)
+      : (data.member?.user?.username || data.user?.username);
+    const senderUsername = typeof rawSenderUser === "string"
+      ? rawSenderUser.replace(/[\r\n\t\[\]<>@#`]/g, " ").replace(/\s+/g, " ").trim().slice(0, 32) || undefined
+      : undefined;
+    const targets = gateway ? sanitizeDiscordTargets(data.targets) : [];
+
     const rawImages = gateway ? sanitizeDiscordImageRefs(data.images) : [];
     const audio = gateway ? sanitizeDiscordAudioRef(data.audio) : undefined;
     const scope = isDM ? `dm:${userId}` : guildId;
@@ -435,6 +547,8 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
           ...(channelId ? { channelId } : {}),
           ...(!gateway ? { applicationId: data.application_id, interactionToken: data.token } : {}),
           ...(speakerName ? { speakerName } : {}),
+          ...(senderUsername ? { senderUsername } : {}),
+          ...(targets.length ? { targets } : {}),
           ...(conversation?.shared ? { sharedTopic: true } : {}),
           ...(conversation?.rootMessageId ? { rootMessageId: conversation.rootMessageId } : {}),
           ...(images.length ? { images } : {}),
@@ -462,6 +576,7 @@ export default {
   scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): void {
     const now = Date.now();
     const cutoff = now - 48 * 60 * 60 * 1000;
+    const antispamCutoff = now - 24 * 60 * 60 * 1000;
     const auditCutoff = now - 90 * 24 * 60 * 60 * 1000;
     ctx.waitUntil(env.LLM_USAGE_DB.batch([
       env.LLM_USAGE_DB.prepare("DELETE FROM ai_job_chunks WHERE request_key IN (SELECT request_key FROM ai_jobs WHERE created_at < ?)").bind(cutoff),
@@ -470,6 +585,8 @@ export default {
       env.LLM_USAGE_DB.prepare("DELETE FROM bot_admin_actions WHERE expires_at < ?").bind(cutoff),
       env.LLM_USAGE_DB.prepare("DELETE FROM bot_panel_confirmations WHERE expires_at < ?").bind(cutoff),
       env.LLM_USAGE_DB.prepare("DELETE FROM bot_panel_actions WHERE expires_at < ?").bind(cutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_nl_mod_confirmations WHERE expires_at < ?").bind(cutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_antispam_counters WHERE window_start < ?").bind(antispamCutoff),
       env.LLM_USAGE_DB.prepare("DELETE FROM bot_settings_drafts WHERE expires_at <= ?").bind(now),
       env.LLM_USAGE_DB.prepare("DELETE FROM ai_conversation_turns WHERE expires_at <= ?").bind(now),
       env.LLM_USAGE_DB.prepare("DELETE FROM ai_conversation_buttons WHERE expires_at <= ?").bind(now),
@@ -479,6 +596,7 @@ export default {
       env.LLM_USAGE_DB.prepare("DELETE FROM bot_admin_audit WHERE created_at < ?").bind(auditCutoff),
       env.LLM_USAGE_DB.prepare("DELETE FROM bot_settings_audit WHERE created_at < ?").bind(auditCutoff),
       env.LLM_USAGE_DB.prepare("DELETE FROM bot_guild_audit WHERE created_at < ?").bind(auditCutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_moderation_audit WHERE created_at < ?").bind(auditCutoff),
     ]).then(() => undefined));
   },
 };

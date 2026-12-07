@@ -1,14 +1,14 @@
 import { failureDetails } from "./failure-details";
 import { Conversations, formatSpeakerLabel, MAX_HISTORY_BYTES } from "./conversations";
 import { getAIPolicy, getExtendedAIPolicy } from "./bot-settings";
-import { APIProvider } from "./api-provider";
+import { APIProvider, YUUKA_SYSTEM_PROMPT } from "./api-provider";
 import {
   extractCodeAttachments,
   StreamingCodeFenceExtractor,
   type BotPlatform,
   type CodeAttachment,
 } from "./code-attachments";
-import type { ConversationTurn, LLMImagePart, LLMProvider, ProviderConfig } from "./llm";
+import type { ConversationTurn, LLMImagePart, LLMProvider, ProviderConfig, ToolMessageTurn } from "./llm";
 import { DELIVERY_DEADLINE_MS, removeMessageReaction, sendChannelChunk, sendWebhookChunk } from "./discord-rest";
 import { splitDiscordContent } from "./discord-content";
 import { RequestBudget } from "./request-budget";
@@ -24,6 +24,20 @@ import { sendTelegramChunk, sendTelegramDraft, setTelegramReaction, telegramUser
 import { fetchValidatedImages, type ImageAttachmentRef } from "./vision";
 import { transcribeValidatedAudio, type AudioAttachmentRef, type WorkersAIBinding } from "./voice";
 import { formatKnowledgeContext, searchKnowledgeBase } from "./knowledge-base";
+import { fetchDiscordContextSummary, resolveDiscordNLAdmin, type DiscordGuildState } from "./discord-tools";
+import { resolveTelegramNLAdmin } from "./telegram-tools";
+import {
+  buildDiscordNLConfirmationComponents,
+  buildNLModerationSystemAddendum,
+  buildTelegramNLConfirmationMarkup,
+  createNLConfirmationSession,
+  executeNLTool,
+  formatPendingActionsBlock,
+  getToolsForPlatform,
+  type NLAdminContext,
+  type NLTargetRef,
+  type PendingNLAction,
+} from "./nl-moderation";
 
 export const AI_UNAVAILABLE = "API AI chưa trả về câu trả lời hợp lệ sau các lần thử. Bạn thử lại sau nhé.";
 export const AI_PAUSED = "AI đang tạm dừng hoặc kênh này không được phép dùng AI. Không gọi AI thêm; nhờ chủ bot/người quản lí kiểm tra /settings hoặc /ai-control.";
@@ -51,6 +65,8 @@ export interface LLMQueueMessage extends ChatContext {
   threadId?: string;
   userId?: string;
   speakerName?: string;
+  senderUsername?: string;
+  targets?: NLTargetRef[];
   sharedTopic?: boolean;
   rootMessageId?: string;
   applicationId?: string;
@@ -377,7 +393,215 @@ export async function handleLLMQueueMessage(
             phase = "answer";
             const provider = dependencies.provider ?? new APIProvider(env, aiFetch);
 
-            if (typeof provider.stream === "function") {
+            // Hybrid Natural Language Moderation & Management Tool Loop:
+            // STRICTLY gated by opt-in `policy.nlModerationEnabled` AND live 2-layer admin check.
+            // When false (regular users, DM, or opt-in disabled), ZERO tools are ever sent to the LLM.
+            let nlModResult: { text: string; confirmationNonce?: string } | null = null;
+            if (!job.isDM && job.guildId && job.userId && policy.nlModerationEnabled && typeof provider.completeWithTools === "function") {
+              const senderTier = platform === "telegram"
+                ? await telegramUserTier(env, env.LLM_USAGE_DB, job.userId)
+                : await userTier(env, env.LLM_USAGE_DB, job.userId);
+              let isAdmin = false;
+              let roleSource: NLAdminContext["sender"]["roleSource"] = "none";
+              let discordState: DiscordGuildState | undefined;
+              if (platform === "discord") {
+                const check = await resolveDiscordNLAdmin(env, env.LLM_USAGE_DB, job.guildId, job.userId, senderTier, fetcher);
+                isAdmin = check.isAdmin;
+                roleSource = check.roleSource;
+                discordState = check.guildState;
+              } else {
+                const tgChatId = job.channelId || (job.guildId.startsWith("tg:") ? job.guildId.slice(3) : job.guildId);
+                const check = await resolveTelegramNLAdmin(env, env.LLM_USAGE_DB, tgChatId, job.userId, senderTier, fetcher);
+                isAdmin = check.isAdmin;
+                roleSource = check.roleSource;
+              }
+
+              if (isAdmin) {
+                const chatId = platform === "telegram"
+                  ? (job.channelId || (job.guildId.startsWith("tg:") ? job.guildId.slice(3) : job.guildId))
+                  : (job.channelId || job.guildId);
+                const ctx: NLAdminContext = {
+                  platform,
+                  scopeId: job.guildId,
+                  chatId,
+                  threadId: job.threadId,
+                  messageId: job.messageId,
+                  sender: {
+                    id: job.userId,
+                    username: job.senderUsername,
+                    displayName: job.speakerName,
+                    tier: senderTier,
+                    isAdmin: true,
+                    roleSource,
+                  },
+                  targets: job.targets ?? [],
+                };
+                const extra = platform === "discord"
+                  ? await fetchDiscordContextSummary(env, job.guildId, discordState, fetcher)
+                  : undefined;
+                const tools = getToolsForPlatform(platform);
+                const systemPrompt = `${YUUKA_SYSTEM_PROMPT}\n\n${buildNLModerationSystemAddendum(ctx, extra)}`;
+                const toolMessages: ToolMessageTurn[] = [];
+                const pendingActions: PendingNLAction[] = [];
+                const executedSummaries: string[] = [];
+                const MAX_TOOL_ROUNDS = 4;
+                const MAX_TOOL_CALLS = 8;
+                let totalToolCalls = 0;
+                let finalText = "";
+
+                for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+                  const turn = await provider.completeWithTools({
+                    prompt: llmPrompt,
+                    systemPrompt,
+                    ...(history.length ? { history } : {}),
+                    ...(resolvedImages.length ? { images: resolvedImages } : {}),
+                    tools,
+                    toolChoice: "auto",
+                    ...(toolMessages.length ? { toolMessages } : {}),
+                  });
+                  if (!turn.toolCalls.length) {
+                    finalText = turn.text.trim();
+                    break;
+                  }
+                  toolMessages.push({
+                    role: "assistant",
+                    content: turn.text || null,
+                    toolCalls: turn.toolCalls,
+                  });
+                  for (const tc of turn.toolCalls) {
+                    if (totalToolCalls >= MAX_TOOL_CALLS) {
+                      toolMessages.push({
+                        role: "tool",
+                        toolCallId: tc.id,
+                        name: tc.name,
+                        content: JSON.stringify({ ok: false, status: "denied", code: "TOOL_CALL_LIMIT", summary: "Đã đạt giới hạn 8 lệnh quản trị trong một lượt." }),
+                      });
+                      continue;
+                    }
+                    totalToolCalls += 1;
+                    const execRes = await executeNLTool(env, env.LLM_USAGE_DB, ctx, tc, {
+                      discordState,
+                      skipLiveAdminRecheck: true,
+                      fetcher,
+                    });
+                    executedSummaries.push(execRes.summary);
+                    if (execRes.pendingAction) pendingActions.push(execRes.pendingAction);
+                    toolMessages.push({
+                      role: "tool",
+                      toolCallId: tc.id,
+                      name: tc.name,
+                      content: JSON.stringify({
+                        ok: execRes.ok,
+                        status: execRes.status,
+                        code: execRes.code,
+                        summary: execRes.summary,
+                      }),
+                    });
+                  }
+                }
+
+                if (!finalText) {
+                  try {
+                    const wrapUp = await provider.completeWithTools({
+                      prompt: llmPrompt,
+                      systemPrompt,
+                      ...(history.length ? { history } : {}),
+                      ...(resolvedImages.length ? { images: resolvedImages } : {}),
+                      tools,
+                      toolChoice: "none",
+                      ...(toolMessages.length ? { toolMessages } : {}),
+                    });
+                    finalText = wrapUp.text.trim();
+                  } catch {
+                    finalText = "";
+                  }
+                }
+                if (!finalText) {
+                  finalText = executedSummaries.length
+                    ? executedSummaries.map(s => `• ${s}`).join("\n")
+                    : AI_UNAVAILABLE;
+                }
+
+                let confirmationNonce: string | undefined;
+                if (pendingActions.length > 0) {
+                  const session = await createNLConfirmationSession(env.LLM_USAGE_DB, ctx, pendingActions);
+                  confirmationNonce = session.nonce;
+                  finalText = `${finalText}\n${formatPendingActionsBlock(pendingActions)}`;
+                }
+                nlModResult = { text: finalText, confirmationNonce };
+              }
+            }
+
+            if (nlModResult) {
+              handledStreaming = true;
+              const deliveryFetch = makeDeliveryFetch(env, conversations, job, binding, "answered", fetcher);
+              const redacted = redactSecrets(nlModResult.text, env);
+              const parts = splitDiscordContent(redacted, platformLimit);
+              let nextSeq = row.sent_chunks === 0 && row.stream_state === "idle"
+                ? 0
+                : await budget.nextChunkSeq(job.requestKey);
+              const persistedParts: Array<{ seq: number; text: string }> = [];
+              for (const part of parts) {
+                const seq = nextSeq++;
+                await budget.recordChunk(job.requestKey, seq, part, true, Date.now(), seq === 0);
+                persistedParts.push({ seq, text: part });
+              }
+              const discordComponents = platform === "discord"
+                ? (nlModResult.confirmationNonce
+                  ? buildDiscordNLConfirmationComponents(nlModResult.confirmationNonce) as Array<Record<string, unknown>>
+                  : (binding && policy.memoryEnabled ? await conversations.controls(binding) : []))
+                : [];
+              const tgMarkup = platform === "telegram"
+                ? (nlModResult.confirmationNonce
+                  ? buildTelegramNLConfirmationMarkup(nlModResult.confirmationNonce)
+                  : (binding && policy.memoryEnabled ? await conversations.telegramControls(binding) : undefined))
+                : undefined;
+
+              for (let i = 0; i < persistedParts.length; i += 1) {
+                const item = persistedParts[i];
+                const isLast = i === persistedParts.length - 1;
+                const res = await sendSingleChunk(
+                  job,
+                  env,
+                  item.text,
+                  item.seq,
+                  deliveryFetch,
+                  isLast && discordComponents.length ? discordComponents : undefined,
+                  Date.now() + DELIVERY_DEADLINE_MS,
+                  wait,
+                  undefined,
+                  isLast ? tgMarkup : undefined,
+                );
+                await budget.markChunkSent(
+                  job.requestKey,
+                  item.seq,
+                  res.discordMessageId,
+                  Date.now(),
+                  binding?.sessionKey,
+                  buildTopicMark(item.seq === 0 || isLast),
+                );
+              }
+              const finishOps: Array<Promise<unknown>> = [
+                budget.delivery(job.requestKey, true, "answered", "stream_finished"),
+                clearProgressReaction(),
+              ];
+              if (binding && policy.memoryEnabled && redacted.length <= MAX_HISTORY_BYTES) {
+                finishOps.push(
+                  conversations.remember(
+                    binding,
+                    job.requestKey,
+                    redactSecrets(job.prompt, env),
+                    redacted,
+                    Date.now(),
+                    policyCtx,
+                    { id: job.userId, label: job.sharedTopic ? speakerLabel : undefined },
+                  ).catch(() => undefined),
+                );
+              }
+              await Promise.all(finishOps);
+              message.ack?.();
+              completedInline = true;
+            } else if (typeof provider.stream === "function") {
               handledStreaming = true;
               const streamStartMs = Date.now();
               const prepMs = streamStartMs - consumerStartMs;

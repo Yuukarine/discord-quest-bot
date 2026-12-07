@@ -6,12 +6,36 @@ export interface LLMImagePart {
   mimeType: string;
 }
 
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  argumentsJson: string;
+}
+
+export interface ToolMessageTurn {
+  role: "assistant" | "tool";
+  content: string | null;
+  toolCalls?: ToolCall[];
+  toolCallId?: string;
+  name?: string;
+}
+
 export interface LLMRequest {
   prompt: string;
   systemPrompt?: string;
   jsonMode?: boolean;
   history?: ConversationTurn[];
   images?: LLMImagePart[];
+  /** Dynamically injected ONLY for verified admins in opt-in NL-moderation groups; omitted otherwise. */
+  tools?: ToolDefinition[];
+  toolChoice?: "auto" | "none";
+  toolMessages?: ToolMessageTurn[];
 }
 
 export interface StreamHooks {
@@ -25,10 +49,19 @@ export interface StreamResult {
   ttftMs?: number;
   reasoningPresent?: boolean;
   attempts?: number;
+  toolCalls?: ToolCall[];
+  finishReason?: string;
+}
+
+export interface ToolCompletionResult {
+  text: string;
+  toolCalls: ToolCall[];
+  finishReason?: string;
 }
 
 export interface LLMProvider {
   complete(request: LLMRequest): Promise<string>;
+  completeWithTools?(request: LLMRequest, signal?: AbortSignal): Promise<ToolCompletionResult>;
   stream?(request: LLMRequest, hooks: StreamHooks): Promise<StreamResult>;
 }
 export type APIFormat = "chat/completions" | "responses" | "messages";

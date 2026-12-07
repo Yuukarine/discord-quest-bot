@@ -1017,6 +1017,14 @@ const HTML = `<!DOCTYPE html>
         '<div><div class="switch-label">Tự gửi code dài thành tệp</div><div class="switch-sub">Đóng gói đoạn mã dài thành tệp cho dễ đọc</div></div>' +
         '<label class="toggle"><input type="checkbox" id="ge-code" ' + (group.codeFileEnabled ? "checked" : "") + ' ' + (!group.canFeatures ? "disabled" : "") + ' /><span class="slider"></span></label>' +
       '</div>' +
+      '<div class="switch-row">' +
+        '<div><div class="switch-label">Quản lý nhóm bằng chat tự nhiên (AI)</div><div class="switch-sub">Cho phép Admin chat tự nhiên để mute/kick/ban/đổi tên nhóm/ghim tin...</div></div>' +
+        '<label class="toggle"><input type="checkbox" id="ge-nlmod" ' + (group.nlModerationEnabled ? "checked" : "") + ' ' + (!group.canFeatures ? "disabled" : "") + ' /><span class="slider"></span></label>' +
+      '</div>' +
+      '<div class="switch-row">' +
+        '<div><div class="switch-label">Chống spam tự động</div><div class="switch-sub">Tự phát hiện & xóa link rác hoặc tin nhắn gửi dồn dập</div></div>' +
+        '<label class="toggle"><input type="checkbox" id="ge-antispam" ' + (group.antispamEnabled ? "checked" : "") + ' ' + (!group.canFeatures ? "disabled" : "") + ' /><span class="slider"></span></label>' +
+      '</div>' +
       '<div class="section-label">Giới hạn lượt hỏi mỗi ngày (1 – 2.000)</div>' +
       '<div class="pills">' +
         [100, 500, 1000, 2000].map(n => '<button class="pill" data-qpreset="' + n + '" ' + (!group.canQuota ? "disabled" : "") + '>' + n.toLocaleString("vi-VN") + '</button>').join("") +
@@ -1049,6 +1057,8 @@ const HTML = `<!DOCTYPE html>
         if (group.canFeatures) {
           payload.visionEnabled = document.getElementById("ge-vision").checked;
           payload.codeFileEnabled = document.getElementById("ge-code").checked;
+          payload.nlModerationEnabled = document.getElementById("ge-nlmod").checked;
+          payload.antispamEnabled = document.getElementById("ge-antispam").checked;
         }
         if (group.canQuota) {
           payload.dailyQuotaLimit = Number(document.getElementById("ge-quota").value);

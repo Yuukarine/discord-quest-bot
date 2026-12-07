@@ -13,6 +13,8 @@ export interface ExtendedAIPolicy extends AIPolicy {
   sharedContextMode: SharedContextMode;
   visionEnabled: boolean;
   codeFileEnabled: boolean;
+  nlModerationEnabled: boolean;
+  antispamEnabled: boolean;
   dailyQuotaLimit: number;
   blocked: boolean;
 }
@@ -35,6 +37,8 @@ interface Settings {
   shared_context_mode?: string;
   vision_enabled?: number;
   code_file_enabled?: number;
+  nl_moderation_enabled?: number;
+  antispam_enabled?: number;
   daily_quota_override?: number | null;
   blocked?: number;
   version: number;
@@ -86,7 +90,7 @@ export async function getGlobalDefaults(db: D1Database): Promise<{
   }
 }
 
-/** Full policy including multi-user shared context, vision, code-as-file, quota override, and server block state. */
+/** Full policy including multi-user shared context, vision, code-as-file, NL moderation, anti-spam, quota override, and server block state. */
 export async function getExtendedAIPolicy(
   db: D1Database,
   context: { guildId?: string; channelId?: string; isDM?: boolean; platform?: "discord" | "telegram" },
@@ -126,6 +130,8 @@ export async function getExtendedAIPolicy(
       sharedContextMode: "off",
       visionEnabled: false,
       codeFileEnabled: false,
+      nlModerationEnabled: false,
+      antispamEnabled: false,
       dailyQuotaLimit: DAILY_REQUEST_LIMIT,
       blocked: false,
     };
@@ -137,6 +143,8 @@ export async function getExtendedAIPolicy(
       sharedContextMode: "off",
       visionEnabled: defaults.visionEnabled,
       codeFileEnabled: defaults.codeFileEnabled,
+      nlModerationEnabled: false,
+      antispamEnabled: false,
       dailyQuotaLimit: DAILY_REQUEST_LIMIT,
       blocked: false,
     };
@@ -148,6 +156,8 @@ export async function getExtendedAIPolicy(
       sharedContextMode: "off",
       visionEnabled: false,
       codeFileEnabled: false,
+      nlModerationEnabled: false,
+      antispamEnabled: false,
       dailyQuotaLimit: DAILY_REQUEST_LIMIT,
       blocked: false,
     };
@@ -165,6 +175,8 @@ export async function getExtendedAIPolicy(
     sharedContextMode: guild ? normalizeSharedMode(guild.shared_context_mode) : defaults.sharedContextMode,
     visionEnabled: guild ? guild.vision_enabled !== 0 : defaults.visionEnabled,
     codeFileEnabled: guild ? guild.code_file_enabled !== 0 : defaults.codeFileEnabled,
+    nlModerationEnabled: !blocked && guild?.nl_moderation_enabled === 1,
+    antispamEnabled: !blocked && guild?.antispam_enabled === 1,
     dailyQuotaLimit,
     blocked,
   };
@@ -208,13 +220,15 @@ async function createDraft(db: D1Database, actor: string, scope: string, ai?: nu
   const sharedMode = normalizeSharedMode(current.shared_context_mode);
   const vision = current.vision_enabled === 0 ? 0 : 1;
   const codeFile = current.code_file_enabled === 0 ? 0 : 1;
+  const nlMod = current.nl_moderation_enabled === 1 ? 1 : 0;
+  const antispam = current.antispam_enabled === 1 ? 1 : 0;
   await db.batch([
     db.prepare("DELETE FROM bot_settings_drafts WHERE expires_at <= ? OR consumed_at IS NOT NULL").bind(now),
     db.prepare(`INSERT INTO bot_settings_drafts(
         nonce, actor_id, scope_id, expected_version, ai_enabled, memory_enabled, allowed_channels,
-        shared_context_mode, vision_enabled, code_file_enabled, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(key, actor, scope, current.version, ai ?? current.ai_enabled, current.memory_enabled, current.allowed_channels, sharedMode, vision, codeFile, now + TTL),
+        shared_context_mode, vision_enabled, code_file_enabled, nl_moderation_enabled, antispam_enabled, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(key, actor, scope, current.version, ai ?? current.ai_enabled, current.memory_enabled, current.allowed_channels, sharedMode, vision, codeFile, nlMod, antispam, now + TTL),
   ]);
   return {
     ...current,
@@ -225,6 +239,8 @@ async function createDraft(db: D1Database, actor: string, scope: string, ai?: nu
     shared_context_mode: sharedMode,
     vision_enabled: vision,
     code_file_enabled: codeFile,
+    nl_moderation_enabled: nlMod,
+    antispam_enabled: antispam,
     revision: 0,
     expires_at: now + TTL,
     consumed_at: null,
@@ -252,6 +268,7 @@ function draftView(
         { name: "Trí nhớ server (24 giờ)", value: draft.memory_enabled ? "Bật" : "Tắt", inline: true },
         { name: "Hiểu nhiều người cùng chat", value: sharedLabel, inline: true },
         { name: "Đọc ảnh · Tự gửi tệp code", value: `${draft.vision_enabled !== 0 ? "Đọc ảnh: Bật" : "Đọc ảnh: Tắt"} · ${draft.code_file_enabled !== 0 ? "Tệp code: Bật" : "Tệp code: Tắt"}`, inline: true },
+        { name: "Quản trị bằng AI · Chống spam", value: `${draft.nl_moderation_enabled === 1 ? "AI Quản trị: Bật" : "AI Quản trị: Tắt"} · ${draft.antispam_enabled === 1 ? "Chống spam: Bật" : "Chống spam: Tắt"}`, inline: true },
         { name: "Kênh được phép dùng AI", value: ids.join(", ") || "Mọi kênh bot có quyền truy cập" },
         { name: "Giới hạn lượt hỏi mỗi ngày", value: `${quotaLabel} lượt/ngày (làm mới 00:00 Việt Nam); Chủ bot và Quản trị viên được miễn lượt.` },
       ],
@@ -271,6 +288,8 @@ function draftView(
       ),
       row(
         button(draft.code_file_enabled !== 0 ? "Tắt gửi tệp code" : "Bật gửi tệp code", `settings:codefile:${key}`, 2, !caps.features),
+        button(draft.nl_moderation_enabled === 1 ? "Tắt AI quản trị" : "Bật AI quản trị", `settings:nlmod:${key}`, 2, !caps.features),
+        button(draft.antispam_enabled === 1 ? "Tắt chống spam" : "Bật chống spam", `settings:antispam:${key}`, 2, !caps.features),
       ),
       row({
         type: 8,
@@ -311,11 +330,13 @@ async function save(db: D1Database, d: Draft, actor: string, now: number, owner:
   const sharedMode = normalizeSharedMode(d.shared_context_mode);
   const vision = d.vision_enabled === 0 ? 0 : 1;
   const codeFile = d.code_file_enabled === 0 ? 0 : 1;
+  const nlMod = d.nl_moderation_enabled === 1 ? 1 : 0;
+  const antispam = d.antispam_enabled === 1 ? 1 : 0;
   const results = await db.batch([
     db.prepare(`UPDATE bot_ai_settings
-      SET ai_enabled = ?, memory_enabled = ?, allowed_channels = ?, shared_context_mode = ?, vision_enabled = ?, code_file_enabled = ?, version = version + 1, update_nonce = ?
+      SET ai_enabled = ?, memory_enabled = ?, allowed_channels = ?, shared_context_mode = ?, vision_enabled = ?, code_file_enabled = ?, nl_moderation_enabled = ?, antispam_enabled = ?, version = version + 1, update_nonce = ?
       WHERE scope_id = ? AND version = ? AND (? = 1 OR EXISTS(SELECT 1 FROM bot_managers WHERE user_id = ?)) AND EXISTS(SELECT 1 FROM bot_settings_drafts WHERE ${valid})`)
-      .bind(d.ai_enabled, d.memory_enabled, d.allowed_channels, sharedMode, vision, codeFile, d.nonce, d.scope_id, d.expected_version, owner ? 1 : 0, actor, ...args),
+      .bind(d.ai_enabled, d.memory_enabled, d.allowed_channels, sharedMode, vision, codeFile, nlMod, antispam, d.nonce, d.scope_id, d.expected_version, owner ? 1 : 0, actor, ...args),
     db.prepare(`INSERT INTO bot_settings_audit(actor_id, scope_id, version, created_at)
       SELECT ?, scope_id, version, ? FROM bot_ai_settings WHERE scope_id = ? AND update_nonce = ?
       AND EXISTS(SELECT 1 FROM bot_settings_drafts WHERE ${valid})`)
@@ -377,7 +398,7 @@ export async function handleSettingsInteraction(interaction: Interaction, env: S
         return response(draftView(await createDraft(env.LLM_USAGE_DB, actor, interaction.guild_id!), guildCaps));
       }
     }
-    const match = id?.match(/^(settings|ai-control):(ai|memory|shared|vision|codefile|channels|channels-modal|channel-select|save|cancel|reload|confirm):([0-9a-f]{32}):(\d{1,10})$/);
+    const match = id?.match(/^(settings|ai-control):(ai|memory|shared|vision|codefile|nlmod|antispam|channels|channels-modal|channel-select|save|cancel|reload|confirm):([0-9a-f]{32}):(\d{1,10})$/);
     if (!match || (global ? match[1] !== "ai-control" : match[1] !== "settings")) return invalid();
     const [, , action, key, revision] = match, now = Date.now(), scope = global ? GLOBAL : interaction.guild_id!;
     const d = await env.LLM_USAGE_DB.prepare("SELECT * FROM bot_settings_drafts WHERE nonce = ? AND actor_id = ? AND scope_id = ? AND revision = ? AND consumed_at IS NULL AND expires_at > ?")
@@ -411,7 +432,10 @@ export async function handleSettingsInteraction(interaction: Interaction, env: S
       const live = await settings(env.LLM_USAGE_DB, scope);
       const changedAi = d.ai_enabled !== live.ai_enabled || d.allowed_channels !== live.allowed_channels;
       const changedMem = d.memory_enabled !== live.memory_enabled || normalizeSharedMode(d.shared_context_mode) !== normalizeSharedMode(live.shared_context_mode);
-      const changedFeat = (d.vision_enabled ?? 1) !== (live.vision_enabled ?? 1) || (d.code_file_enabled ?? 1) !== (live.code_file_enabled ?? 1);
+      const changedFeat = (d.vision_enabled ?? 1) !== (live.vision_enabled ?? 1)
+        || (d.code_file_enabled ?? 1) !== (live.code_file_enabled ?? 1)
+        || (d.nl_moderation_enabled ?? 0) !== (live.nl_moderation_enabled ?? 0)
+        || (d.antispam_enabled ?? 0) !== (live.antispam_enabled ?? 0);
       if ((changedAi && !caps.ai) || (changedMem && !caps.memory) || (changedFeat && !caps.features)) {
         return notice("Chủ bot đã giới hạn một số quyền cấu hình của bạn. Mở lại /settings để cập nhật.");
       }
@@ -430,6 +454,8 @@ export async function handleSettingsInteraction(interaction: Interaction, env: S
       shared: "manage_guild_memory",
       vision: "manage_ai_features",
       codefile: "manage_ai_features",
+      nlmod: "manage_ai_features",
+      antispam: "manage_ai_features",
     };
     const need = requiredCap[action];
     if (need && !await hasCapability(env, env.LLM_USAGE_DB, actor, need, scope)) {
@@ -453,6 +479,8 @@ export async function handleSettingsInteraction(interaction: Interaction, env: S
     }
     else if (interaction.type === 3 && action === "vision") { assignment = "vision_enabled"; value = d.vision_enabled === 0 ? 1 : 0; }
     else if (interaction.type === 3 && action === "codefile") { assignment = "code_file_enabled"; value = d.code_file_enabled === 0 ? 1 : 0; }
+    else if (interaction.type === 3 && action === "nlmod") { assignment = "nl_moderation_enabled"; value = d.nl_moderation_enabled === 1 ? 0 : 1; }
+    else if (interaction.type === 3 && action === "antispam") { assignment = "antispam_enabled"; value = d.antispam_enabled === 1 ? 0 : 1; }
     else if (interaction.type === 3 && action === "channel-select") {
       const selected = Array.isArray(interaction.data?.values) ? [...new Set(interaction.data.values)] : [];
       if (selected.length > 25 || selected.some(x => !/^\d{1,20}$/.test(x))) return notice("Danh sách kênh không hợp lệ.");
@@ -471,5 +499,5 @@ export async function handleSettingsInteraction(interaction: Interaction, env: S
     const changed = await env.LLM_USAGE_DB.prepare(`UPDATE bot_settings_drafts SET ${assignment} = ?, revision = revision + 1 WHERE ${where}`).bind(value, ...args).run();
     if (changed.meta.changes !== 1) return invalid();
     return response(draftView({ ...d, [assignment]: value, revision: d.revision + 1 }, caps));
-  } catch { return notice("Không đọc/lưu được cấu hình. AI không được tự bỏ qua lỗi chính sách; chủ bot cần kiểm tra database/migration 0008–0012 trước khi thử lại."); }
+  } catch { return notice("Không đọc/lưu được cấu hình. AI không được tự bỏ qua lỗi chính sách; chủ bot cần kiểm tra database/migration 0008–0015 trước khi thử lại."); }
 }

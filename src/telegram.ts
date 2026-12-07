@@ -12,6 +12,8 @@ import {
   renderOrEditTelegram,
 } from "./telegram-panel";
 import type { ImageAttachmentRef } from "./vision";
+import { checkAndEnforceAntiSpam } from "./antispam";
+import { handleNLConfirmationInteraction, type NLTargetRef } from "./nl-moderation";
 
 const MAX_RATE_LIMIT_RETRIES = 2;
 const MAX_RATE_LIMIT_WAIT_MS = 5_000;
@@ -269,6 +271,13 @@ export async function setTelegramMenuButton(
   }
 }
 
+interface TelegramEntity {
+  type?: string;
+  offset?: number;
+  length?: number;
+  user?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
+}
+
 interface TelegramUpdate {
   update_id?: number;
   message?: {
@@ -278,15 +287,20 @@ interface TelegramUpdate {
     chat?: { id?: number; type?: string; title?: string };
     text?: string;
     caption?: string;
+    entities?: TelegramEntity[];
+    caption_entities?: TelegramEntity[];
     photo?: Array<{ file_id?: string; file_size?: number }>;
     voice?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
     audio?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
-    reply_to_message?: { message_id?: number; from?: { id?: number; is_bot?: boolean; username?: string } };
+    reply_to_message?: {
+      message_id?: number;
+      from?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
+    };
   };
   callback_query?: {
     id?: string;
     from?: { id?: number; is_bot?: boolean };
-    message?: { message_id?: number; chat?: { id?: number; type?: string } };
+    message?: { message_id?: number; message_thread_id?: number; chat?: { id?: number; type?: string } };
     data?: string;
   };
   inline_query?: {
@@ -295,6 +309,39 @@ interface TelegramUpdate {
     query?: string;
     chat_type?: string;
   };
+}
+
+function extractTelegramTargets(message: NonNullable<TelegramUpdate["message"]>): NLTargetRef[] {
+  const out: NLTargetRef[] = [];
+  const seen = new Set<string>();
+  const clean = (s: string | undefined) => (s ?? "").replace(/[\r\n\t\[\]<>@#`]/g, " ").replace(/\s+/g, " ").trim().slice(0, 32);
+  const pushUser = (
+    u: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string } | undefined,
+    source: NLTargetRef["source"],
+  ) => {
+    if (!u?.id || u.is_bot) return;
+    const id = String(u.id);
+    if (!tgUserId(id) || seen.has(id) || out.length >= 10) return;
+    seen.add(id);
+    const username = clean(u.username);
+    const displayName = clean([u.first_name, u.last_name].filter(Boolean).join(" "));
+    out.push({
+      id,
+      ...(username ? { username } : {}),
+      ...(displayName ? { displayName } : {}),
+      source,
+    });
+  };
+  const entities = [...(message.entities ?? []), ...(message.caption_entities ?? [])];
+  for (const ent of entities) {
+    if (ent?.type === "text_mention" && ent.user) {
+      pushUser(ent.user, "text_mention");
+    }
+  }
+  if (message.reply_to_message?.from) {
+    pushUser(message.reply_to_message.from, "reply");
+  }
+  return out;
 }
 
 function extractTelegramAudioRef(message: NonNullable<TelegramUpdate["message"]>): AudioAttachmentRef | undefined {
@@ -543,6 +590,37 @@ export async function handleTelegramWebhook(
       await telegramCall(env.TELEGRAM_BOT_TOKEN!, "answerCallbackQuery", JSON.stringify({ callback_query_id: cb.id, text }), fetcher).catch(() => undefined);
     };
 
+    const nlModMatch = cbData.match(/^nlmod:(confirm|cancel):([0-9a-f]{32})$/);
+    if (nlModMatch) {
+      if (isDM) {
+        await answerCb("Xác nhận quản trị AI chỉ dùng trong nhóm Telegram.");
+        return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+      }
+      const [, decision, nonce] = nlModMatch;
+      try {
+        const actorTier = await telegramUserTier(env, env.LLM_USAGE_DB, actorId);
+        const res = await handleNLConfirmationInteraction(env, env.LLM_USAGE_DB, {
+          platform: "telegram",
+          scopeId: `tg:${chatId}`,
+          channelId: chatId,
+          threadId: typeof cb.message?.message_thread_id === "number" ? String(cb.message.message_thread_id) : undefined,
+          actorId,
+          actorTier,
+          action: decision as "confirm" | "cancel",
+          nonce,
+        }, fetcher);
+        await answerCb(res.ok ? (decision === "confirm" ? "Đã thực thi thao tác." : "Đã hủy thao tác.") : res.text.slice(0, 180));
+        if (res.ok || res.status === "expired" || res.status === "already_used" || res.status === "failed") {
+          await renderOrEditTelegram(env.TELEGRAM_BOT_TOKEN!, chatId, { text: res.text }, fetcher, {
+            editMessageId: cb.message?.message_id,
+          }).catch(() => undefined);
+        }
+      } catch {
+        await answerCb("Không thể xử lý xác nhận lúc này. Vui lòng thử lại.");
+      }
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+    }
+
     if (!cbData.startsWith("tgpanel:")) {
       try {
         const view = await handleTgExtendedCallback(cbData, {
@@ -637,10 +715,30 @@ export async function handleTelegramWebhook(
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
+  const scope = isDM ? `tg:dm:${userId}` : `tg:${chatId}`;
+  if (!isDM && rawText) {
+    try {
+      const antiSpam = await checkAndEnforceAntiSpam(env, env.LLM_USAGE_DB, {
+        platform: "telegram",
+        scopeId: scope,
+        chatId,
+        threadId,
+        messageId,
+        userId,
+        userTier: tier,
+        text: rawText,
+      }, fetcher);
+      if (antiSpam.triggered) {
+        return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+      }
+    } catch {
+      // Never block normal webhook flow if anti-spam check fails transiently.
+    }
+  }
+
   const cmdMatch = rawText.match(/^\/([a-z0-9_-]+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/i);
   const command = cmdMatch?.[1]?.toLowerCase();
   const commandArg = (cmdMatch?.[2] ?? "").trim();
-  const scope = isDM ? `tg:dm:${userId}` : `tg:${chatId}`;
 
   // Best-effort capture of friendly Telegram group titles & manager display names for the Mini App directory.
   const chatTitle = typeof msg.chat.title === "string" ? msg.chat.title.trim() : "";
@@ -990,6 +1088,10 @@ export async function handleTelegramWebhook(
   if (admission === "accepted") {
     const images = policy.visionEnabled ? extractTelegramPhotoRefs(msg) : [];
     const audio = extractTelegramAudioRef(msg);
+    const targets = isDM ? [] : extractTelegramTargets(msg);
+    const senderUsername = typeof msg.from.username === "string"
+      ? msg.from.username.replace(/[\r\n\t\[\]<>@#`]/g, " ").trim().slice(0, 32) || undefined
+      : undefined;
     const job: LLMQueueMessage = {
       platform: "telegram",
       requestKey,
@@ -1001,6 +1103,8 @@ export async function handleTelegramWebhook(
       messageId,
       ...(threadId ? { threadId } : {}),
       ...(speakerName ? { speakerName } : {}),
+      ...(senderUsername ? { senderUsername } : {}),
+      ...(targets.length ? { targets } : {}),
       ...(conversation?.shared ? { sharedTopic: true } : {}),
       ...(conversation?.rootMessageId ? { rootMessageId: conversation.rootMessageId } : {}),
       ...(images.length ? { images } : {}),

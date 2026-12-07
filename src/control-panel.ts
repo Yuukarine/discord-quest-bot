@@ -515,6 +515,8 @@ async function renderServerDetail(
   const sharedOn = cfg?.shared_context_mode === "reply_and_thread";
   const visionOn = cfg?.vision_enabled !== 0;
   const codeOn = cfg?.code_file_enabled !== 0;
+  const nlModOn = cfg?.nl_moderation_enabled === 1;
+  const antispamOn = cfg?.antispam_enabled === 1;
   const blocked = cfg?.blocked === 1;
   const limit = typeof cfg?.daily_quota_override === "number" ? cfg.daily_quota_override : DAILY_REQUEST_LIMIT;
   const lbl = labels.get(scopeId);
@@ -536,6 +538,10 @@ async function renderServerDetail(
     button(`Tệp code: ${codeOn ? "Bật" : "Tắt"}`, `${opts.prefix}:srv_feat:code:${scopeId}`, codeOn ? 3 : 2, !opts.canFeatures),
     button("📢 Thông báo riêng", `${opts.prefix}:srv_announce:${scopeId}`, 1, !opts.canAnnounce),
   ];
+  const row3 = [
+    button(`AI Quản trị: ${nlModOn ? "Bật" : "Tắt"}`, `${opts.prefix}:srv_feat:nlmod:${scopeId}`, nlModOn ? 3 : 2, !(opts.canFeatures || opts.canAi)),
+    button(`Anti-Spam: ${antispamOn ? "Bật" : "Tắt"}`, `${opts.prefix}:srv_feat:antispam:${scopeId}`, antispamOn ? 3 : 2, !(opts.canFeatures || opts.canAi)),
+  ];
 
   return {
     allowed_mentions: mentions,
@@ -549,13 +555,14 @@ async function renderServerDetail(
         { name: "Hoạt động 48 giờ", value: `${st?.total ?? 0} câu · ${st?.completed ?? 0} xong · ${st?.failed ?? 0} sự cố`, inline: true },
         {
           name: "Tính năng đang bật",
-          value: `Trí nhớ 24h: **${memOn ? "Bật" : "Tắt"}** · Hiểu nhiều người chat: **${sharedOn ? "Bật" : "Tắt"}** · Đọc hình ảnh: **${visionOn ? "Bật" : "Tắt"}** · Tự gửi tệp code: **${codeOn ? "Bật" : "Tắt"}**`,
+          value: `Trí nhớ 24h: **${memOn ? "Bật" : "Tắt"}** · Hiểu nhiều người chat: **${sharedOn ? "Bật" : "Tắt"}** · Đọc hình ảnh: **${visionOn ? "Bật" : "Tắt"}** · Tự gửi tệp code: **${codeOn ? "Bật" : "Tắt"}** · AI Quản trị: **${nlModOn ? "Bật" : "Tắt"}** · Anti-Spam: **${antispamOn ? "Bật" : "Tắt"}**`,
         },
       ],
     }],
     components: [
       row(...row1),
       row(...row2),
+      row(...row3),
       tabSelectRow("servers", opts.prefix, opts.allowedTabs),
     ],
   };
@@ -861,7 +868,10 @@ async function executePanelAction(
     if (!validDiscordId(pending.target_id)) return notice("Chỉ chỉnh được server Discord tại đây.");
     const feat = String(data.feat ?? "");
     const needCap: ManagerCapability = (feat === "mem" || feat === "shared") ? "manage_guild_memory" : "manage_ai_features";
-    if (!isOwnerActor && !await hasCapability(env, env.LLM_USAGE_DB, actor, needCap, pending.target_id)) {
+    const allowed = isOwnerActor
+      || await hasCapability(env, env.LLM_USAGE_DB, actor, needCap, pending.target_id)
+      || ((feat === "nlmod" || feat === "antispam") && await hasCapability(env, env.LLM_USAGE_DB, actor, "manage_guild_ai", pending.target_id));
+    if (!allowed) {
       return notice("Bạn chưa được cấp quyền chỉnh tính năng này cho server.");
     }
     const colMap: Record<string, [string, unknown, string]> = {
@@ -869,6 +879,8 @@ async function executePanelAction(
       shared: ["shared_context_mode", data.value === "reply_and_thread" ? "reply_and_thread" : "off", data.value === "reply_and_thread" ? "Nhiều người:Bật" : "Nhiều người:Tắt"],
       vision: ["vision_enabled", data.value === 0 ? 0 : 1, data.value === 0 ? "Đọc ảnh:Tắt" : "Đọc ảnh:Bật"],
       code: ["code_file_enabled", data.value === 0 ? 0 : 1, data.value === 0 ? "Tệp code:Tắt" : "Tệp code:Bật"],
+      nlmod: ["nl_moderation_enabled", data.value === 1 ? 1 : 0, data.value === 1 ? "AI Quản trị:Bật" : "AI Quản trị:Tắt"],
+      antispam: ["antispam_enabled", data.value === 1 ? 1 : 0, data.value === 1 ? "Anti-Spam:Bật" : "Anti-Spam:Tắt"],
     };
     const entry = colMap[feat];
     if (!entry) return notice("Tính năng không hợp lệ.");
@@ -1462,22 +1474,27 @@ export async function handlePanelInteraction(
         components: [row(button("Xác nhận", `${prefix}:act_confirm:${nonce}`, nextAi ? 3 : 4), button("Hủy", `${prefix}:act_cancel:${nonce}`))],
       });
     }
-    if (interaction.type === 3 && /^(?:panel|admin-panel):srv_feat:(mem|shared|vision|code):(\d{1,20})$/.test(id)) {
-      const m = id.match(/^(?:panel|admin-panel):srv_feat:(mem|shared|vision|code):(\d{1,20})$/)!;
+    if (interaction.type === 3 && /^(?:panel|admin-panel):srv_feat:(mem|shared|vision|code|nlmod|antispam):(\d{1,20})$/.test(id)) {
+      const m = id.match(/^(?:panel|admin-panel):srv_feat:(mem|shared|vision|code|nlmod|antispam):(\d{1,20})$/)!;
       const [, feat, scopeId] = m;
       const needCap: ManagerCapability = (feat === "mem" || feat === "shared") ? "manage_guild_memory" : "manage_ai_features";
-      if (!owner && !await hasCapability(env, env.LLM_USAGE_DB, actor, needCap, scopeId)) {
+      const allowed = owner
+        || await hasCapability(env, env.LLM_USAGE_DB, actor, needCap, scopeId)
+        || ((feat === "nlmod" || feat === "antispam") && await hasCapability(env, env.LLM_USAGE_DB, actor, "manage_guild_ai", scopeId));
+      if (!allowed) {
         return notice("Bạn chưa được cấp quyền chỉnh tính năng này cho server.");
       }
       const cur = await env.LLM_USAGE_DB.prepare(
-        "SELECT memory_enabled, shared_context_mode, vision_enabled, code_file_enabled FROM bot_ai_settings WHERE scope_id = ?",
-      ).bind(scopeId).first<{ memory_enabled?: number; shared_context_mode?: string; vision_enabled?: number; code_file_enabled?: number }>();
+        "SELECT memory_enabled, shared_context_mode, vision_enabled, code_file_enabled, nl_moderation_enabled, antispam_enabled FROM bot_ai_settings WHERE scope_id = ?",
+      ).bind(scopeId).first<{ memory_enabled?: number; shared_context_mode?: string; vision_enabled?: number; code_file_enabled?: number; nl_moderation_enabled?: number; antispam_enabled?: number }>();
       let nextVal: unknown;
       let label: string;
       if (feat === "mem") { nextVal = cur?.memory_enabled === 1 ? 0 : 1; label = nextVal ? "BẬT trí nhớ 24h" : "TẮT trí nhớ 24h"; }
       else if (feat === "shared") { nextVal = cur?.shared_context_mode === "reply_and_thread" ? "off" : "reply_and_thread"; label = nextVal === "reply_and_thread" ? "BẬT hiểu nhiều người chat" : "TẮT hiểu nhiều người chat"; }
       else if (feat === "vision") { nextVal = cur?.vision_enabled === 0 ? 1 : 0; label = nextVal ? "BẬT đọc hình ảnh" : "TẮT đọc hình ảnh"; }
-      else { nextVal = cur?.code_file_enabled === 0 ? 1 : 0; label = nextVal ? "BẬT tự gửi tệp code" : "TẮT tự gửi tệp code"; }
+      else if (feat === "code") { nextVal = cur?.code_file_enabled === 0 ? 1 : 0; label = nextVal ? "BẬT tự gửi tệp code" : "TẮT tự gửi tệp code"; }
+      else if (feat === "nlmod") { nextVal = cur?.nl_moderation_enabled === 1 ? 0 : 1; label = nextVal ? "BẬT AI Quản trị (ngôn ngữ tự nhiên)" : "TẮT AI Quản trị (ngôn ngữ tự nhiên)"; }
+      else { nextVal = cur?.antispam_enabled === 1 ? 0 : 1; label = nextVal ? "BẬT Anti-Spam tự động" : "TẮT Anti-Spam tự động"; }
       const nonce = await createPanelAction(env.LLM_USAGE_DB, actor, "srv_features", scopeId, { feat, value: nextVal });
       return response({
         flags: 64,

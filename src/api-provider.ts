@@ -1,5 +1,15 @@
 import { httpFailure } from "./failure-details";
-import type { APIFormat, ConversationTurn, LLMProvider, LLMRequest, ProviderConfig, StreamHooks, StreamResult } from "./llm";
+import type {
+  APIFormat,
+  ConversationTurn,
+  LLMProvider,
+  LLMRequest,
+  ProviderConfig,
+  StreamHooks,
+  StreamResult,
+  ToolCall,
+  ToolCompletionResult,
+} from "./llm";
 import { MAX_STREAM_OUTPUT_CHARS } from "./stream-chunker";
 
 export const YUUKA_SYSTEM_PROMPT = `# DANH TÍNH VÀ CÁCH XƯNG HÔ
@@ -158,7 +168,7 @@ export class APIProvider implements LLMProvider {
     this.reasoningEffort = rawEffort && VALID_REASONING_EFFORTS.has(rawEffort) ? rawEffort : undefined;
   }
 
-  private buildBody(request: LLMRequest): object {
+  private buildBody(request: LLMRequest, forceNonStream = false): object {
     const system = request.systemPrompt ?? YUUKA_SYSTEM_PROMPT;
     const history = conversationHistory(request.history);
     const images = request.images?.length ? request.images : undefined;
@@ -196,11 +206,60 @@ export class APIProvider implements LLMProvider {
         ...images.map(img => ({ type: "image_url", image_url: { url: img.dataUrl } })),
       ]
       : request.prompt;
+    const extraToolTurns: Array<Record<string, unknown>> = [];
+    if (Array.isArray(request.toolMessages)) {
+      for (const turn of request.toolMessages) {
+        if (turn.role === "assistant") {
+          extraToolTurns.push({
+            role: "assistant",
+            content: turn.content ?? null,
+            ...(turn.toolCalls?.length ? {
+              tool_calls: turn.toolCalls.map(tc => ({
+                id: tc.id,
+                type: "function",
+                function: { name: tc.name, arguments: tc.argumentsJson },
+              })),
+            } : {}),
+          });
+        } else if (turn.role === "tool" && turn.toolCallId) {
+          extraToolTurns.push({
+            role: "tool",
+            tool_call_id: turn.toolCallId,
+            ...(turn.name ? { name: turn.name } : {}),
+            content: turn.content ?? "",
+          });
+        }
+      }
+    }
+    const hasTools = Array.isArray(request.tools) && request.tools.length > 0;
+    const toolsPayload = hasTools
+      ? {
+        tools: request.tools!.map(t => ({
+          type: "function",
+          function: {
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters,
+          },
+        })),
+        tool_choice: request.toolChoice ?? "auto",
+      }
+      : {};
     return {
       model: this.env.LLM_MODEL,
-      messages: [{ role: "system", content: system }, ...history, { role: "user" as const, content: userContent }],
-      ...(request.jsonMode ? { response_format: { type: "json_object" } } : { stream: true }),
+      messages: [
+        { role: "system", content: system },
+        ...history,
+        { role: "user" as const, content: userContent },
+        ...extraToolTurns,
+      ],
+      ...(request.jsonMode
+        ? { response_format: { type: "json_object" } }
+        : forceNonStream
+          ? { stream: false }
+          : { stream: true }),
       ...(this.reasoningEffort && !request.jsonMode ? { reasoning_effort: this.reasoningEffort } : {}),
+      ...toolsPayload,
     };
   }
 
@@ -209,9 +268,36 @@ export class APIProvider implements LLMProvider {
     const deadline = Date.now() + PROVIDER_TIMEOUT_MS;
     for (let attempt = 0; ; attempt++) {
       try {
-        const result = await this.attempt(body, request.jsonMode === true, deadline, undefined, 0);
+        const result = await this.attempt(body, request.jsonMode === true, deadline, undefined, 0, false);
         return result.text!;
       } catch (error) {
+        if (!(error instanceof RetryableResponseError) || attempt >= PROVIDER_ATTEMPTS - 1) throw error;
+        const delay = Math.max(RETRY_DELAYS_MS[attempt], error.retryAfterMs);
+        if (Date.now() + delay >= deadline) throw error;
+        await this.wait(delay);
+      }
+    }
+  }
+
+  /**
+   * Executes one OpenAI-compatible tool-calling turn (non-streaming JSON or SSE fallback),
+   * returning both assistant text and any parsed tool calls cleanly.
+   */
+  async completeWithTools(request: LLMRequest, signal?: AbortSignal): Promise<ToolCompletionResult> {
+    const body = this.buildBody(request, true);
+    const deadline = Date.now() + PROVIDER_TIMEOUT_MS;
+    for (let attempt = 0; ; attempt++) {
+      if (signal?.aborted) return { text: "", toolCalls: [], finishReason: "aborted" };
+      const fbTimeout = attempt < PROVIDER_ATTEMPTS - 1 ? this.firstByteTimeoutMs : 0;
+      try {
+        const result = await this.attempt(body, false, deadline, signal ? { onDelta: () => undefined, signal } : undefined, fbTimeout, true);
+        return {
+          text: (result.text ?? "").trim(),
+          toolCalls: result.toolCalls ?? [],
+          finishReason: result.finishReason,
+        };
+      } catch (error) {
+        if (signal?.aborted) return { text: "", toolCalls: [], finishReason: "aborted" };
         if (!(error instanceof RetryableResponseError) || attempt >= PROVIDER_ATTEMPTS - 1) throw error;
         const delay = Math.max(RETRY_DELAYS_MS[attempt], error.retryAfterMs);
         if (Date.now() + delay >= deadline) throw error;
@@ -230,13 +316,15 @@ export class APIProvider implements LLMProvider {
       // final attempt keeps the full remaining deadline so genuinely slow prompts never fail prematurely.
       const fbTimeout = attempt < PROVIDER_ATTEMPTS - 1 ? this.firstByteTimeoutMs : 0;
       try {
-        const result = await this.attempt(body, request.jsonMode === true, deadline, hooks, fbTimeout);
+        const result = await this.attempt(body, request.jsonMode === true, deadline, hooks, fbTimeout, Boolean(request.tools?.length));
         return {
           emittedChars: result.emittedChars,
           streamed: result.streamed,
           ttftMs: result.firstByteAt ? Math.max(0, result.firstByteAt - startedAt) : undefined,
           reasoningPresent: result.reasoningPresent,
           attempts: attempt + 1,
+          ...(result.toolCalls?.length ? { toolCalls: result.toolCalls } : {}),
+          ...(result.finishReason ? { finishReason: result.finishReason } : {}),
         };
       } catch (error) {
         if (hooks.signal?.aborted) return { emittedChars: 0, streamed: true, attempts: attempt + 1 };
@@ -254,7 +342,16 @@ export class APIProvider implements LLMProvider {
     deadline: number,
     hooks?: StreamHooks,
     firstByteTimeoutMs = 0,
-  ): Promise<{ text?: string; emittedChars: number; streamed: boolean; firstByteAt?: number; reasoningPresent?: boolean }> {
+    allowToolCalls = false,
+  ): Promise<{
+    text?: string;
+    emittedChars: number;
+    streamed: boolean;
+    firstByteAt?: number;
+    reasoningPresent?: boolean;
+    toolCalls?: ToolCall[];
+    finishReason?: string;
+  }> {
     let response: Response;
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new RetryableResponseError("LLM request timed out");
@@ -330,9 +427,11 @@ export class APIProvider implements LLMProvider {
           timeoutSignal,
           diagnostic,
           jsonMode,
-          hooks,
+          allowToolCalls ? undefined : hooks,
           clearFirstByteTimer,
           fbController?.signal,
+          allowToolCalls,
+          hooks?.signal,
         );
       }
 
@@ -381,6 +480,23 @@ export class APIProvider implements LLMProvider {
         if (choice?.finish_reason === "length" || parsed.status === "incomplete" || parsed.stop_reason === "max_tokens") {
           throw new RetryableResponseError("Truncated LLM response");
         }
+        const rawToolCalls = allowToolCalls && this.format === "chat/completions" && Array.isArray(choice?.message?.tool_calls)
+          ? choice.message.tool_calls
+          : [];
+        const parsedToolCalls: ToolCall[] = [];
+        for (let idx = 0; idx < rawToolCalls.length; idx += 1) {
+          const tc = rawToolCalls[idx];
+          const fnName = typeof tc?.function?.name === "string" ? tc.function.name.trim() : "";
+          if (!fnName) continue;
+          const callId = typeof tc?.id === "string" && tc.id.trim() ? tc.id.trim() : `call_${idx + 1}`;
+          const rawArgs = typeof tc?.function?.arguments === "string"
+            ? tc.function.arguments
+            : tc?.function?.arguments && typeof tc.function.arguments === "object"
+              ? JSON.stringify(tc.function.arguments)
+              : "{}";
+          parsedToolCalls.push({ id: callId, name: fnName, argumentsJson: rawArgs });
+        }
+
         const text = this.format === "chat/completions" ? choice?.message?.content
           : this.format === "responses" ? parsed.output_text ?? (Array.isArray(parsed.output) ? parsed.output : [])
             .filter((x: { type?: string }) => x?.type === "message")
@@ -389,6 +505,20 @@ export class APIProvider implements LLMProvider {
         diagnostic.text_kind = text === undefined ? "absent" : text === null ? "null" : Array.isArray(text) ? "array" : typeof text;
         if (typeof text === "string") diagnostic.text_chars = text.length;
         diagnostic.transport_marker_suffix = typeof text === "string" && /(?:EOF|\[DONE\])\s*$/.test(text);
+
+        if (parsedToolCalls.length > 0) {
+          const safeText = typeof text === "string" ? text.trim() : "";
+          return {
+            text: safeText,
+            emittedChars: safeText.length,
+            streamed: false,
+            firstByteAt,
+            reasoningPresent: Boolean(diagnostic.reasoning_present),
+            toolCalls: parsedToolCalls,
+            finishReason: typeof finish === "string" ? finish : "tool_calls",
+          };
+        }
+
         if (typeof text !== "string" || !text.trim() || /(?:EOF|\[DONE\])\s*$/.test(text)) {
           throw new RetryableResponseError("Invalid LLM text response");
         }
@@ -396,11 +526,11 @@ export class APIProvider implements LLMProvider {
           try { JSON.parse(text); } catch { throw new RetryableResponseError("Malformed LLM JSON content"); }
         }
         const trimmed = text.trim();
-        if (hooks?.onDelta) {
+        if (hooks?.onDelta && !allowToolCalls) {
           await hooks.onDelta(trimmed);
-          return { emittedChars: trimmed.length, streamed: false, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
+          return { emittedChars: trimmed.length, streamed: false, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present), finishReason: typeof finish === "string" ? finish : undefined };
         }
-        return { text: trimmed, emittedChars: trimmed.length, streamed: false, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
+        return { text: trimmed, emittedChars: trimmed.length, streamed: false, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present), finishReason: typeof finish === "string" ? finish : undefined };
       } catch (error) {
         if (error instanceof RetryableResponseError) Object.assign(error, { providerDiagnostics: diagnostic });
         throw error;
@@ -425,7 +555,9 @@ export class APIProvider implements LLMProvider {
     hooks?: StreamHooks,
     onFirstByte?: () => void,
     firstByteSignal?: AbortSignal,
-  ): Promise<{ text?: string; emittedChars: number; streamed: boolean; firstByteAt?: number; reasoningPresent?: boolean }> {
+    allowToolCalls = false,
+    externalSignal?: AbortSignal,
+  ): Promise<{ text?: string; emittedChars: number; streamed: boolean; firstByteAt?: number; reasoningPresent?: boolean; toolCalls?: ToolCall[]; finishReason?: string }> {
     const decoder = new TextDecoder();
     diagnostic.sse_framing = true;
     diagnostic.response_bytes = 0;
@@ -434,7 +566,10 @@ export class APIProvider implements LLMProvider {
     let emittedChars = 0, hasNonWhitespace = false, tailWindow = "";
     let size = 0, doneMarker = false, refused = false, finishReason: unknown;
     let firstByteAt: number | undefined;
-    const incremental = Boolean(hooks?.onDelta);
+    let toolArgChars = 0;
+    const toolCallsByIndex = new Map<number, { id: string; name: string; argumentsJson: string }>();
+    const incremental = Boolean(hooks?.onDelta) && !allowToolCalls;
+    const isCancelled = () => Boolean(hooks?.signal?.aborted || externalSignal?.aborted);
     const streamError = (message: string): Error => Object.assign(new Error(message), { providerDiagnostics: diagnostic });
 
     const dispatch = async (): Promise<void> => {
@@ -461,6 +596,23 @@ export class APIProvider implements LLMProvider {
         finishReason = "content_filter";
         diagnostic.finish_kind = "content_filter";
         throw streamError("LLM safety refusal");
+      }
+      if (allowToolCalls && Array.isArray(delta?.tool_calls)) {
+        for (let i = 0; i < delta.tool_calls.length; i += 1) {
+          const tc = delta.tool_calls[i];
+          const idx = typeof tc?.index === "number" && Number.isInteger(tc.index) && tc.index >= 0 ? tc.index : i;
+          const existing = toolCallsByIndex.get(idx) ?? { id: "", name: "", argumentsJson: "" };
+          if (typeof tc?.id === "string" && tc.id.trim()) existing.id = tc.id.trim();
+          if (typeof tc?.function?.name === "string" && tc.function.name.length > 0) {
+            existing.name += tc.function.name;
+          }
+          if (typeof tc?.function?.arguments === "string" && tc.function.arguments.length > 0) {
+            toolArgChars += tc.function.arguments.length;
+            if (toolArgChars > MAX_STREAM_OUTPUT_CHARS) throw streamError("LLM stream output limit exceeded");
+            existing.argumentsJson += tc.function.arguments;
+          }
+          toolCallsByIndex.set(idx, existing);
+        }
       }
       if (delta?.content !== undefined && delta?.content !== null) {
         if (typeof delta.content !== "string") throw streamError("Invalid LLM text response");
@@ -506,10 +658,10 @@ export class APIProvider implements LLMProvider {
     };
 
     try {
-      while (!doneMarker && !hooks?.signal?.aborted) {
+      while (!doneMarker && !isCancelled()) {
         let chunk: ReadableStreamReadResult<Uint8Array>;
         try { chunk = await reader.read(); } catch {
-          if (hooks?.signal?.aborted) return { emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
+          if (isCancelled()) return { emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
           if (firstByteSignal?.aborted && emittedChars === 0 && size === 0) {
             throw Object.assign(new RetryableResponseError("LLM request timed out"), { providerDiagnostics: diagnostic });
           }
@@ -541,7 +693,7 @@ export class APIProvider implements LLMProvider {
         for (const line of lines) {
           if (line.length > MAX_SSE_LINE_BYTES) throw streamError("LLM stream line too large");
           await processLine(line);
-          if (doneMarker || hooks?.signal?.aborted) break;
+          if (doneMarker || isCancelled()) break;
         }
       }
     } finally {
@@ -550,7 +702,7 @@ export class APIProvider implements LLMProvider {
       reader.releaseLock();
     }
 
-    if (hooks?.signal?.aborted) {
+    if (isCancelled()) {
       return { emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
     }
 
@@ -564,13 +716,40 @@ export class APIProvider implements LLMProvider {
     if (!doneMarker) throw streamError("Incomplete LLM response stream");
     if (refused || finish === "content_filter") throw streamError("LLM safety refusal");
     if (finish === "length") throw streamError("Truncated LLM response");
+
+    const parsedToolCalls: ToolCall[] = [];
+    if (allowToolCalls && toolCallsByIndex.size > 0) {
+      const sorted = [...toolCallsByIndex.entries()].sort((a, b) => a[0] - b[0]);
+      for (let i = 0; i < sorted.length; i += 1) {
+        const [, entry] = sorted[i];
+        const name = entry.name.trim();
+        if (!name) continue;
+        parsedToolCalls.push({
+          id: entry.id || `call_${i + 1}`,
+          name,
+          argumentsJson: entry.argumentsJson || "{}",
+        });
+      }
+    }
+    if (parsedToolCalls.length > 0) {
+      return {
+        text: answer.trim(),
+        emittedChars,
+        streamed: true,
+        firstByteAt,
+        reasoningPresent: Boolean(diagnostic.reasoning_present),
+        toolCalls: parsedToolCalls,
+        finishReason: finish ?? "tool_calls",
+      };
+    }
+
     if (!hasNonWhitespace || /(?:EOF|\[DONE\])\s*$/.test(tailWindow)) throw streamError("Invalid LLM text response");
     if (jsonMode) {
       if (incremental) throw streamError("Malformed LLM JSON content");
       try { JSON.parse(answer); } catch { throw streamError("Malformed LLM JSON content"); }
     }
     return incremental
-      ? { emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) }
-      : { text: answer.trim(), emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
+      ? { emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present), finishReason: finish }
+      : { text: answer.trim(), emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present), finishReason: finish };
   }
 }
