@@ -393,7 +393,11 @@ export async function handleLLMQueueMessage(
                 }
               };
 
-              const emitTextAndAttachments = async (text: string, attachments: CodeAttachment[]): Promise<void> => {
+              const emitTextAndAttachments = async (
+                text: string,
+                attachments: CodeAttachment[],
+                trailingText?: string,
+              ): Promise<void> => {
                 if (text) {
                   const { chunks, limitReached } = chunker.push(text);
                   for (let i = 0; i < chunks.length; i += 1) {
@@ -418,7 +422,8 @@ export async function handleLLMQueueMessage(
                     const notice = files.map(f => `📎 Mã nguồn đã đính kèm trong tệp \`${f.filename}\` (${f.lineCount} dòng).`).join("\n");
                     const persisted = await redactAndPersistChunk(notice);
                     if (!persisted) return;
-                    await deliverPersistedChunk(persisted.seq, persisted.redacted, undefined, files);
+                    const ok = await deliverPersistedChunk(persisted.seq, persisted.redacted, undefined, files);
+                    if (!ok) return;
                   } else {
                     for (let i = 0; i < flushed.length; i += 1) {
                       const persisted = await redactAndPersistChunk(flushed[i]);
@@ -431,6 +436,19 @@ export async function handleLLMQueueMessage(
                       );
                       if (!ok) return;
                     }
+                  }
+                }
+                if (trailingText && !getStop()) {
+                  const { chunks, limitReached } = chunker.push(trailingText);
+                  for (const chunk of chunks) {
+                    const persisted = await redactAndPersistChunk(chunk);
+                    if (!persisted) return;
+                    const ok = await deliverPersistedChunk(persisted.seq, persisted.redacted);
+                    if (!ok) return;
+                  }
+                  if (limitReached) {
+                    stopReason = "limit_reached";
+                    streamAbort.abort();
                   }
                 }
               };
@@ -447,7 +465,7 @@ export async function handleLLMQueueMessage(
                     onDelta: async (delta) => {
                       if (getStop()) { streamAbort.abort(); return; }
                       const segment = codeExtractor.push(delta);
-                      await emitTextAndAttachments(segment.text, segment.attachments);
+                      await emitTextAndAttachments(segment.text, segment.attachments, segment.trailingText);
                     },
                   },
                 );

@@ -66,7 +66,7 @@ describe("code-as-file attachments", () => {
     const files = [];
     for (const p of parts) {
       const seg = extractor.push(p);
-      text += seg.text;
+      text += seg.text + (seg.trailingText ?? "");
       files.push(...seg.attachments);
     }
     const tail = extractor.flush();
@@ -81,7 +81,7 @@ describe("code-as-file attachments", () => {
     expect(text).toContain("Chạy bằng npm test.");
   });
 
-  it("delivers long code blocks as Discord multipart file attachments in queue consumer", async () => {
+  it("delivers long code blocks as Discord multipart file attachments without splitting post-fence words", async () => {
     const db = new SQLiteD1();
     dbs.push(db);
     const budget = new RequestBudget(db);
@@ -103,7 +103,8 @@ describe("code-as-file attachments", () => {
       async stream(_req, hooks) {
         await hooks.onDelta("Đây là mã nguồn:\n```ts\n");
         await hooks.onDelta(`${longTsCode}\n`);
-        await hooks.onDelta("```\nChúc bạn chạy mượt!");
+        await hooks.onDelta("```\n\nV");
+        await hooks.onDelta("ài điểm đáng nói!");
         return { emittedChars: 900, streamed: true };
       },
     };
@@ -121,9 +122,13 @@ describe("code-as-file attachments", () => {
     const form = multipartReq.init.body;
     const payload = JSON.parse(String(form.get("payload_json")));
     expect(payload.content).toContain("code-1.ts");
+    expect(payload.content.endsWith("V")).toBe(false);
     expect(payload.attachments).toEqual([{ id: 0, filename: "code-1.ts" }]);
     const uploaded = form.get("files[0]");
     expect(uploaded).toBeTruthy();
     expect(await uploaded.text()).toContain("export const line29 = 29;");
+
+    const jsonReq = requests.find(r => typeof r.init?.body === "string");
+    expect(JSON.parse(jsonReq.init.body).content).toBe("Vài điểm đáng nói!");
   });
 });

@@ -148,6 +148,8 @@ export function extractCodeAttachments(
 export interface StreamingCodeSegment {
   text: string;
   attachments: CodeAttachment[];
+  /** Text appearing after the last emitted attachment in this delta; must NOT be flushed with the attachment. */
+  trailingText?: string;
 }
 
 /**
@@ -184,7 +186,14 @@ export class StreamingCodeFenceExtractor {
     if (!delta) return { text: "", attachments: [] };
     let input = delta.replace(/\r\n?/g, "\n");
     let outText = "";
+    let trailingText = "";
     const outAttachments: CodeAttachment[] = [];
+
+    const appendOut = (chunk: string) => {
+      if (!chunk) return;
+      if (outAttachments.length > 0) trailingText += chunk;
+      else outText += chunk;
+    };
 
     while (input.length > 0) {
       if (!this.inFence) {
@@ -195,14 +204,14 @@ export class StreamingCodeFenceExtractor {
           // Hold back up to 2 trailing backticks in case ``` splits across SSE deltas.
           const trailing = combined.match(/`{1,2}$/)?.[0].length ?? 0;
           if (trailing > 0) {
-            outText += combined.slice(0, combined.length - trailing);
+            appendOut(combined.slice(0, combined.length - trailing));
             this.outsideTail = combined.slice(combined.length - trailing);
           } else {
-            outText += combined;
+            appendOut(combined);
           }
           break;
         }
-        outText += combined.slice(0, openIdx);
+        appendOut(combined.slice(0, openIdx));
         this.inFence = true;
         this.fenceHeader = "";
         this.fenceHeaderDone = false;
@@ -214,7 +223,7 @@ export class StreamingCodeFenceExtractor {
           this.fenceHeader += input;
           if (this.fenceHeader.length > 64) {
             // Malformed header without newline; pass through inline.
-            outText += "```" + this.fenceHeader;
+            appendOut("```" + this.fenceHeader);
             this.inFence = false;
             this.fenceHeader = "";
           }
@@ -230,7 +239,7 @@ export class StreamingCodeFenceExtractor {
           this.fenceBody = combined;
           // Guard RAM: if a single open fence exceeds platform limit, flush inline immediately.
           if (encoder.encode(this.fenceBody).byteLength > this.maxBytes) {
-            outText += `\`\`\`${this.fenceHeader}\n${this.fenceBody}`;
+            appendOut(`\`\`\`${this.fenceHeader}\n${this.fenceBody}`);
             this.inFence = false;
             this.fenceHeader = "";
             this.fenceHeaderDone = false;
@@ -241,8 +250,16 @@ export class StreamingCodeFenceExtractor {
         const code = combined.slice(0, closeIdx);
         const rest = combined.slice(closeIdx + 3);
         const resolved = this.finalizeFence(code, true);
-        outText += resolved.text;
-        if (resolved.attachment) outAttachments.push(resolved.attachment);
+        if (resolved.attachment) {
+          if (trailingText) {
+            outText += trailingText;
+            trailingText = "";
+          }
+          outText += resolved.text;
+          outAttachments.push(resolved.attachment);
+        } else {
+          appendOut(resolved.text);
+        }
         this.inFence = false;
         this.fenceHeader = "";
         this.fenceHeaderDone = false;
@@ -251,7 +268,9 @@ export class StreamingCodeFenceExtractor {
       }
     }
 
-    return { text: outText, attachments: outAttachments };
+    return trailingText
+      ? { text: outText, attachments: outAttachments, trailingText }
+      : { text: outText, attachments: outAttachments };
   }
 
   flush(): StreamingCodeSegment {
