@@ -120,11 +120,14 @@ export const gatewayClientOptions = () => ({
   allowedMentions: { parse: [] },
 });
 
+export const DEFAULT_LOGIN_TIMEOUT_MS = 180_000;
+
 export const startGateway = (env = process.env, {
   createClient = (options) => new Client(options),
   deliver = deliverToWorker,
   typing = sendTyping,
   processSignals = process,
+  loginTimeoutMs,
 } = {}) => {
   loadDevVars(env);
   const token = env.DISCORD_BOT_TOKEN;
@@ -138,6 +141,8 @@ export const startGateway = (env = process.env, {
     || isPrivateOrLoopbackHost(upstream.hostname)) {
     throw new Error("STAGING_WORKER_URL must be HTTPS without credentials, query or fragment");
   }
+  const rawTimeout = loginTimeoutMs ?? (env.GATEWAY_LOGIN_TIMEOUT_MS !== undefined ? Number(env.GATEWAY_LOGIN_TIMEOUT_MS) : DEFAULT_LOGIN_TIMEOUT_MS);
+  const effectiveLoginTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 0 ? Math.trunc(rawTimeout) : DEFAULT_LOGIN_TIMEOUT_MS;
   if (env.GATEWAY_VALIDATE_ONLY === "1") {
     log("runtime_validated", { node: process.versions.node });
     return { ready: Promise.resolve(), isReady: () => false, async shutdown() {} };
@@ -149,6 +154,7 @@ export const startGateway = (env = process.env, {
   const typingTimers = new Set();
   let stopped = false;
   let verified = false;
+  let loginWatchdog = null;
   let shutdownPromise;
   let resolveReady;
   let rejectReady;
@@ -156,8 +162,16 @@ export const startGateway = (env = process.env, {
   // CLI failures are logged with a fixed category, not token-containing SDK errors.
   ready.catch(() => undefined);
 
+  const clearLoginWatchdog = () => {
+    if (loginWatchdog !== null) {
+      clearTimeout(loginWatchdog);
+      loginWatchdog = null;
+    }
+  };
+
   const onReady = () => {
     if (stopped) return;
+    clearLoginWatchdog();
     if (client.user?.id !== botUserId) {
       log("startup_failure", { category: "bot_identity_mismatch" });
       rejectReady(new Error("DISCORD_BOT_USER_ID does not match the authenticated bot"));
@@ -223,21 +237,50 @@ export const startGateway = (env = process.env, {
   const onReconnecting = () => log("reconnect_scheduled", { category: "discord_sdk_reconnect" });
   const onResumed = () => log("RESUMED");
   const onDisconnect = () => log("websocket_close", { category: "discord_sdk_disconnect" });
+  const onRateLimited = (info) => {
+    const retryAfterMs = Number.isFinite(info?.timeToReset) ? Math.max(0, Math.trunc(info.timeToReset))
+      : Number.isFinite(info?.retryAfter) ? Math.max(0, Math.trunc(info.retryAfter)) : undefined;
+    const route = typeof info?.route === "string" ? info.route.replace(/[^A-Za-z0-9_/:.-]/g, "").slice(0, 64) : undefined;
+    const method = typeof info?.method === "string" ? info.method.replace(/[^A-Z]/gi, "").toUpperCase().slice(0, 12) : undefined;
+    log("discord_rate_limited", {
+      retry_after_ms: retryAfterMs,
+      global: Boolean(info?.global),
+      ...(method ? { method } : {}),
+      ...(route ? { route } : {}),
+    });
+  };
+  const onInvalidRequestWarning = (info) => {
+    log("discord_invalid_request_warning", {
+      count: Number.isFinite(info?.count) ? Math.trunc(info.count) : undefined,
+      remaining_ms: Number.isFinite(info?.remainingTime) ? Math.trunc(info.remainingTime) : undefined,
+    });
+  };
   const handlers = [
     [Events.ClientReady, onReady], [Events.MessageCreate, onMessage], [Events.Error, onError],
     [Events.ShardError, onShardError], [Events.ShardReconnecting, onReconnecting],
     [Events.ShardResume, onResumed], [Events.ShardDisconnect, onDisconnect],
   ];
   for (const [event, handler] of handlers) client.on(event, handler);
+  const restHandlers = [
+    ["rateLimited", onRateLimited],
+    ["invalidRequestWarning", onInvalidRequestWarning],
+  ];
+  if (typeof client.rest?.on === "function") {
+    for (const [event, handler] of restHandlers) client.rest.on(event, handler);
+  }
   const signalShutdown = () => { void shutdown(); };
   const shutdown = () => {
     if (shutdownPromise) return shutdownPromise;
     stopped = true;
     verified = false;
+    clearLoginWatchdog();
     rejectReady(new Error("Gateway stopped"));
     processSignals.off("SIGINT", signalShutdown);
     processSignals.off("SIGTERM", signalShutdown);
     for (const [event, handler] of handlers) client.off(event, handler);
+    if (typeof client.rest?.off === "function") {
+      for (const [event, handler] of restHandlers) client.rest.off(event, handler);
+    }
     for (const timer of typingTimers) clearInterval(timer);
     typingTimers.clear();
     shutdownPromise = (async () => {
@@ -250,8 +293,18 @@ export const startGateway = (env = process.env, {
   };
   processSignals.on("SIGINT", signalShutdown);
   processSignals.on("SIGTERM", signalShutdown);
+  if (effectiveLoginTimeoutMs > 0) {
+    loginWatchdog = setTimeout(() => {
+      if (stopped || verified) return;
+      log("startup_failure", { category: "discord_login_timeout", timeout_ms: effectiveLoginTimeoutMs });
+      rejectReady(new Error("Discord login timed out"));
+      void shutdown();
+    }, effectiveLoginTimeoutMs);
+    loginWatchdog.unref?.();
+  }
   log("connecting", { transport: "discord.js" });
   void Promise.resolve().then(() => client.login(token)).catch(() => {
+    clearLoginWatchdog();
     log("startup_failure", { category: "discord_login_failed" });
     rejectReady(new Error("Discord login failed"));
     void shutdown();

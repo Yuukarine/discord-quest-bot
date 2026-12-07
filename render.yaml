@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: yuuka-discord-gateway
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm run gateway:render
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22.13.0"
+      - key: GATEWAY_LOGIN_TIMEOUT_MS
+        value: "180000"
+      - key: DISCORD_BOT_TOKEN
+        sync: false
+      - key: DISCORD_BOT_USER_ID
+        sync: false
+      - key: STAGING_WORKER_URL
+        sync: false
+      - key: GATEWAY_SHARED_SECRET
+        sync: false

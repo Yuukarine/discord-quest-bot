@@ -172,4 +172,36 @@ describe("official discord.js Gateway runtime", () => {
     expect(output).toContain("RESUMED");
     expect(output).not.toContain("PRIVATE");
   });
+  it("logs sanitized Discord REST rateLimited metadata without secrets and removes rest listeners on shutdown", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const client = new FakeClient();
+    client.rest = new EventEmitter();
+    const { runtime } = boot({ createClient: () => client });
+    await runtime.ready;
+    client.rest.emit("rateLimited", {
+      timeToReset: 420_000,
+      global: true,
+      method: "GET",
+      route: "/gateway/bot",
+      url: "https://discord.com/api/v10/gateway/bot?PRIVATE=1",
+    });
+    expect(client.rest.listenerCount("rateLimited")).toBe(1);
+    await runtime.shutdown();
+    expect(client.rest.listenerCount("rateLimited")).toBe(0);
+    const output = log.mock.calls.flat().join(" ");
+    expect(output).toContain("discord_rate_limited");
+    expect(output).toContain("420000");
+    expect(output).toContain("/gateway/bot");
+    expect(output).not.toContain("PRIVATE");
+  });
+  it("exits startup cleanly via login watchdog when Discord login stalls (e.g. Render shared-IP 429)", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const client = new FakeClient();
+    client.login = vi.fn(() => new Promise(() => undefined));
+    const { runtime } = boot({ createClient: () => client, loginTimeoutMs: 30 });
+    await expect(runtime.ready).rejects.toThrow("Discord login timed out");
+    await runtime.shutdown();
+    expect(client.destroy).toHaveBeenCalledOnce();
+    expect(log.mock.calls.flat().join(" ")).toContain("discord_login_timeout");
+  });
 });
