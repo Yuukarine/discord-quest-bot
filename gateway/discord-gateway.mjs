@@ -30,6 +30,43 @@ function isPrivateOrLoopbackHost(hostname) {
   return false;
 }
 
+export function sanitizeSpeakerName(raw) {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/[\r\n\t\[\]<>@#`]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 32);
+}
+
+/**
+ * Strips the bot's own mention(s) and resolves other `<@id>` mentions in-place to `@SafeName`
+ * so multi-user questions keep their grammar without leaking raw IDs or trigger pings.
+ */
+export function resolveInPlaceMentions(content, botUserId, mentionedUsers) {
+  if (typeof content !== "string") return "";
+  const escapedBot = String(botUserId ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const withoutBot = escapedBot
+    ? content.replace(new RegExp(`<@!?${escapedBot}>`, "g"), " ")
+    : content;
+
+  const lookup = (id) => {
+    if (!mentionedUsers) return null;
+    if (typeof mentionedUsers.get === "function") return mentionedUsers.get(id) ?? null;
+    if (Array.isArray(mentionedUsers)) return mentionedUsers.find(u => u && String(u.id) === id) ?? null;
+    if (typeof mentionedUsers === "object" && id in mentionedUsers) return mentionedUsers[id];
+    return null;
+  };
+
+  const resolved = withoutBot.replace(/<@!?(\d{1,20})>/g, (_m, id) => {
+    const user = lookup(id);
+    let safe = sanitizeSpeakerName(user?.displayName || user?.globalName || user?.username || "");
+    if (!safe || /^(?:everyone|here)$/i.test(safe)) safe = `u:${id.slice(-4)}`;
+    return `@${safe}`;
+  });
+  return resolved.replace(/[ \t]{2,}/g, " ").trim();
+}
+
 export function extractDiscordImageRefs(attachments) {
   if (!attachments) return [];
   const list = typeof attachments.values === "function" ? [...attachments.values()] : Array.isArray(attachments) ? attachments : [];
@@ -189,8 +226,11 @@ export const startGateway = (env = process.env, {
       content: message.content, author: message.author, webhook_id: message.webhookId || undefined,
     };
     if (message.system || shouldIgnoreDiscordMessage(normalized, botUserId) || typeof message.content !== "string") return;
-    const rawPrompt = message.guildId ? extractMentionPrompt(message.content, botUserId) : message.content.trim();
-    if (rawPrompt === null || seen.has(message.id)) return;
+    const mentionCheck = message.guildId ? extractMentionPrompt(message.content, botUserId) : message.content.trim();
+    if (mentionCheck === null || seen.has(message.id)) return;
+    const rawPrompt = message.guildId
+      ? resolveInPlaceMentions(message.content, botUserId, message.mentions?.users)
+      : message.content.trim();
     const images = extractDiscordImageRefs(message.attachments);
     const prompt = rawPrompt || (images.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "");
     if (!prompt || prompt.length > 4000) return;
@@ -198,6 +238,13 @@ export const startGateway = (env = process.env, {
       log("request_dropped", { category: "gateway_overloaded" });
       return;
     }
+    const replyToMessageId = SNOWFLAKE_RE.test(String(message.reference?.messageId ?? ""))
+      ? String(message.reference.messageId)
+      : undefined;
+    const isThread = Boolean(message.channel?.isThread?.() || [10, 11, 12].includes(message.channel?.type));
+    const speakerName = sanitizeSpeakerName(
+      message.member?.displayName || message.author?.globalName || message.author?.username || "",
+    );
     seen.add(message.id);
     // Keep only replay IDs, never prompt/output history. Worker is the durable dedupe authority.
     if (seen.size > 1_000) seen.delete(seen.values().next().value);
@@ -217,6 +264,9 @@ export const startGateway = (env = process.env, {
           userId: message.author.id,
           gatewayStartedAt,
           ...(images.length ? { images } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
+          ...(isThread ? { isThread: true } : {}),
+          ...(speakerName ? { speakerName } : {}),
         };
         const body = JSON.stringify(payload);
         await deliver({ body, workerUrl, sharedSecret });

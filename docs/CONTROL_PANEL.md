@@ -51,4 +51,13 @@ Panel có mã nguồn và regression tests local; chưa xác minh bằng bot/acc
 
 Owner panel có thêm **Điều khiển AI** (pause/resume toàn bot, phải xác nhận trong DM) và **Dashboard server** (metadata recent48h phân trang). Các nút manager grant/revoke vẫn chỉ owner.
 
-`/settings` là panel **trong server** riêng cho owner/appointed manager, chỉ cấu hình AI/memory/channel; không cấp quyền manager. `/dashboard` trong server cũng cho hai cấp này, DM tổng quan chỉ owner. Memory cần cả guild cho phép và user opt-in, TTL24h; xem `CONVERSATIONS.md`.
+`/settings` là panel **trong server** riêng cho owner/appointed manager, chỉ cấu hình AI/memory/channel/shared-context/vision/code-as-file (có thêm Discord Native Channel Select `type: 8`); không cấp quyền manager. `/dashboard` trong server kiểm tra quyền `view_dashboard` và `allowed_scopes`. Memory cá nhân cần cả guild cho phép và user opt-in, TTL 24h; xem `CONVERSATIONS.md`.
+
+## Nâng cấp Panel 7 Tab & Phân quyền chi tiết cho Manager (Migration `0012`)
+
+- **Owner DM Panel (`/panel` hoặc DM `panel`)** mở rộng điều hướng **7 Tab** qua String Select Menu (`overview`, `managers`, `servers`, `policy`, `audit`, `broadcast`, `telegram`), giữ nguyên hàng nút legacy (`panel:refresh`, `panel:grant`, `panel:revoke`).
+- **12 quyền nguyên tử (Capabilities)** cho từng Manager lưu trong `bot_manager_profiles` (kèm 4 Preset `observer`, `operator`, `moderator`, `custom`), **phạm vi Server/Nhóm** (`allowed_scopes`: `*` hoặc tối đa 25 Guild/Telegram ID), và **Trần quyền toàn cục (`manager_policy_ceiling`)** trong `bot_global_policy`.
+- **Delegated Manager Panel (`/admin-panel` hoặc DM `admin-panel`)**: chỉ hiển thị các tab và nút mà Manager hiện tại thực sự có quyền (`effective = profile.capabilities ∩ ceiling` & kiểm `allowed_scopes`). Backend luôn kiểm tra lại `hasCapability(...)` khi thực thi.
+- **Thao tác nhạy cảm luôn qua Preview + Confirm 120s** (`bot_panel_actions`, single-use, actor-bound) và ghi audit metadata-only vào `bot_panel_audit`: Broadcast (`allowed_mentions: { parse: [] }`; `all` chỉ dành cho Owner), dọn tin nhắn của chính bot (`cleanBotMessages`, tối đa 50 tin do bot gửi), chỉnh quota override (`1..2000`), và chặn/bỏ chặn server (chỉ Owner).
+- Manager được cấp `emergency_pause_global` có thể xác nhận tạm dừng khẩn cấp toàn bot (`/ai-control`), nhưng **chỉ Owner** mới được bật lại (`resume`).
+

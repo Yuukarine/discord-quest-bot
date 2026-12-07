@@ -50,4 +50,14 @@ Thiết kế độc lập lấy cảm hứng từ cơ chế Waku snapshot `61a76
 
 ## Cố ý chưa thêm
 
-Không free-text reply wake đòi Message Content Intent, không đọc file/media khi chưa kiểm capability provider, không scheduler nhắc lịch, không AI moderation hay runtime tools/skills. Đây là gói hội thoại/vận hành trước, tránh ôm thêm bề mặt tấn công không cần thiết. Delta Force tiếp tục dormant.
+Không free-text reply wake đòi Message Content Intent, không scheduler nhắc lịch, không AI moderation hay runtime tools/skills. Delta Force tiếp tục dormant.
+
+## Đồng bộ ngữ cảnh đa người dùng Giai đoạn 1 (Migration `0012`)
+
+- **Cấu hình theo Server/Nhóm (`shared_context_mode`)**: mặc định `'off'` (giữ cách ly 1-1 theo từng người dùng); có thể bật `'reply_and_thread'` trong `/settings` (khi `memory_enabled = 1`) hoặc đổi mặc định toàn cục từ Owner DM Panel.
+- **Discord Thread & Telegram Forum Topic**: tin nhắn trong cùng Thread/Topic chia sẻ một `topic_id` chung (không cần bật `Message Content Intent`).
+- **Reply-Chain Graph bền vững (`ai_message_topics`)**: khi người dùng B reply trực tiếp tin nhắn của người dùng A hoặc phản hồi của bot (chunk đầu hoặc chunk cuối được đánh chỉ mục ngay trong `markChunkSent` batch của D1), Worker nối B vào đúng `topic_id` ngay cả sau khi Render/Worker restart.
+- **Speaker Tagging chống giả mạo**: phiên chia sẻ gắn nhãn `[u:<4-số-cuối-userId> (<tên-đã-lọc>)]` lưu tại `ai_conversation_turns.speaker_id/speaker_label`; phiên cá nhân 1-1 và DM giữ nguyên không gắn prefix.
+- **Xử lý mention tại chỗ (Gateway)**: `resolveInPlaceMentions` bỏ mention kích hoạt bot nhưng chuyển mention người khác (`<@id>`) thành `@SafeName` tại đúng vị trí câu (chặn `@everyone`/`@here`) để không vỡ ngữ pháp khi bàn luận nhiều người.
+- **Tối ưu ghi D1 & RAM Render**: chỉ index tin user + chunk đầu và chunk cuối của bot (tối đa 2 dòng/lượt), dọn tự động sau 48h bởi cron; Render Gateway giữ `MessageManager: 0`.
+

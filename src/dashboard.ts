@@ -1,4 +1,4 @@
-import { userTier } from "./permissions";
+import { getManagerProfile, hasCapability, isOwner, scopeAllowed } from "./permissions";
 import { DAILY_REQUEST_LIMIT, vietnamDate } from "./request-budget";
 import type { Env } from "./llm-queue";
 
@@ -12,8 +12,11 @@ export async function handleDashboardInteraction(data: { type: number; guild_id?
   const isDM = !data.guild_id, actor = isDM ? data.user?.id : data.member?.user?.id;
   if ((isDM && data.member) || (!isDM && data.user) || !id(actor)) return reply("Không xác minh được người yêu cầu dashboard.");
   if (!isDM && !id(data.guild_id)) return reply("Server không hợp lệ.");
-  const tier = await userTier(env, env.LLM_USAGE_DB, actor);
-  if ((isDM && tier !== "owner") || (!isDM && tier === "user")) return reply("Dashboard chỉ dành cho owner (DM/server) và người quản lí do owner cấp quyền trong server.");
+  const owner = isOwner(env, actor);
+  if (isDM && !owner) return reply("Dashboard chỉ dành cho owner (DM/server) và người quản lí do owner cấp quyền trong server.");
+  if (!isDM && !owner && !await hasCapability(env, env.LLM_USAGE_DB, actor, "view_dashboard", data.guild_id)) {
+    return reply("Dashboard chỉ dành cho owner (DM/server) và người quản lí được chủ bot cấp quyền xem dashboard tại server này.");
+  }
   let page = 0;
   if (data.type === 3) {
     const m = data.data?.custom_id?.match(/^dashboard:(?:open|(\d{1,20}):(\d{1,5}))$/);
@@ -22,11 +25,14 @@ export async function handleDashboardInteraction(data: { type: number; guild_id?
   }
   const cutoff = Date.now() - 48 * 60 * 60_000;
   try {
+    const profile = owner ? null : await getManagerProfile(env.LLM_USAGE_DB, actor);
     const scopes = isDM ? (await env.LLM_USAGE_DB.prepare(`SELECT DISTINCT guild_id FROM ai_jobs
       WHERE created_at >= ? AND guild_id NOT LIKE 'dm:%' AND guild_id NOT LIKE 'tg:dm:%' ORDER BY guild_id LIMIT 6 OFFSET ?`)
       .bind(cutoff, page * 5).all<{ guild_id: string }>()).results.map(x => x.guild_id) : [data.guild_id!];
     const hasNext = isDM && scopes.length > 5;
-    const validScopes = scopes.slice(0, 5).filter(s => /^\d{1,20}$/.test(s) || /^tg:-?\d{1,20}$/.test(s));
+    const validScopes = scopes.slice(0, 5)
+      .filter(s => /^\d{1,20}$/.test(s) || /^tg:-?\d{1,20}$/.test(s))
+      .filter(s => owner || !profile || scopeAllowed(profile.allowedScopes, s));
     const lines: string[] = [];
     if (validScopes.length) {
       const placeholders = validScopes.map(() => "?").join(", ");

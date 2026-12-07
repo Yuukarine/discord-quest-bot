@@ -2,32 +2,68 @@ import { AI_JOB_LEASE_MS } from "./request-budget";
 import { hashGatewayMessageId } from "./gateway-auth";
 import type { ConversationTurn } from "./llm";
 import type { Env } from "./llm-queue";
-import { getAIPolicy } from "./bot-settings";
+import { getExtendedAIPolicy, type SharedContextMode } from "./bot-settings";
+import type { BotPlatform } from "./code-attachments";
 
 export const MEMORY_TTL_MS = 24 * 60 * 60_000;
 const BUTTON_TTL_MS = 15 * 60_000;
 // Hard Worker/parser memory ceiling, not a token economy: never silently trim/summarize history.
 export const MAX_HISTORY_BYTES = 1_048_576;
-export interface ConversationContext { userId?: string; guildId?: string; channelId?: string; isDM?: boolean }
-export interface ConversationBinding { sessionKey: string; epoch: number | null }
+
+export interface ConversationContext {
+  platform?: BotPlatform;
+  userId?: string;
+  guildId?: string;
+  channelId?: string;
+  threadId?: string;
+  isThread?: boolean;
+  isDM?: boolean;
+  messageId?: string;
+  replyToMessageId?: string;
+  speakerName?: string;
+}
+
+export interface ConversationBinding {
+  sessionKey: string;
+  epoch: number | null;
+  shared?: boolean;
+  rootMessageId?: string;
+}
+
 interface Session { enabled: number; epoch: number; expires_at: number }
-const id = (s: unknown): s is string => typeof s === "string" && /^\d{1,20}$/.test(s);
+const id = (s: unknown): s is string => typeof s === "string" && /^-?\d{1,20}$/.test(s);
+const scopeToken = (s: unknown): s is string => typeof s === "string" && /^(?:\d{1,20}|tg:-?\d{1,20})$/.test(s);
 const nonce = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, "0")).join("");
 const mentions = { parse: [] as string[] };
 const response = (data: unknown, type = 4) => new Response(JSON.stringify({ type, data }), { headers: { "Content-Type": "application/json" } });
 const notice = (content: string) => response({ content, flags: 64, allowed_mentions: mentions });
 
+/** Spoof-proof speaker label bound to stable userId suffix; strips control & delimiter chars. */
+export function formatSpeakerLabel(userId?: string, rawName?: string): string | undefined {
+  if (!userId) return undefined;
+  const suffix = userId.slice(-4);
+  const safeName = (rawName ?? "")
+    .replace(/[\r\n\t\[\]<>`@#]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 24);
+  return safeName ? `u:${suffix} (${safeName})` : `u:${suffix}`;
+}
+
 export async function conversationKey(context: ConversationContext): Promise<string | null> {
-  if (!id(context.userId) || !id(context.channelId) || (!context.isDM && !id(context.guildId))) return null;
+  if (!id(context.userId) || !id(context.channelId) || (!context.isDM && !scopeToken(context.guildId))) return null;
   return hashGatewayMessageId(`conversation:${context.isDM ? "dm" : context.guildId}:${context.channelId}:${context.userId}`);
 }
+
 /** Every read/write checks consent, epoch and expiry. Forget/off invalidates in-flight writes and buttons. */
 export class Conversations {
   constructor(readonly db: D1Database) {}
+
   async state(key: string, now = Date.now()): Promise<Session | null> {
     return this.db.prepare("SELECT enabled, epoch, expires_at FROM ai_conversations WHERE session_key = ? AND expires_at > ?")
       .bind(key, now).first<Session>();
   }
+
   async setEnabled(key: string, enabled: boolean, now = Date.now()): Promise<void> {
     await this.db.batch([
       this.db.prepare(`INSERT INTO ai_conversations(session_key, enabled, epoch, expires_at) VALUES (?, ?, 1, ?)
@@ -37,6 +73,7 @@ export class Conversations {
       this.db.prepare("DELETE FROM ai_conversation_buttons WHERE session_key = ?").bind(key),
     ]);
   }
+
   async forget(key: string, _now = Date.now()): Promise<void> {
     await this.db.batch([
       this.db.prepare("UPDATE ai_conversations SET epoch = epoch + 1 WHERE session_key = ?").bind(key),
@@ -47,33 +84,155 @@ export class Conversations {
       this.db.prepare("UPDATE ai_jobs SET content = NULL WHERE session_key = ? AND status = 'completed'").bind(key),
     ]);
   }
-  async binding(context: ConversationContext, memoryPermitted: boolean): Promise<ConversationBinding | undefined> {
-    const key = await conversationKey(context); if (!key) return undefined;
-    const s = memoryPermitted ? await this.state(key) : null;
-    return { sessionKey: key, epoch: s?.enabled === 1 ? s.epoch : null };
+
+  async recordMessageTopic(
+    platform: BotPlatform,
+    channelId: string,
+    messageId: string,
+    topicId: string,
+    rootMessageId: string,
+    speakerId: string,
+    now = Date.now(),
+  ): Promise<void> {
+    await this.db.prepare(
+      `INSERT OR IGNORE INTO ai_message_topics(platform, channel_id, message_id, topic_id, root_message_id, speaker_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(platform, channelId, messageId, topicId, rootMessageId, speakerId, now).run();
   }
+
+  async lookupMessageTopic(
+    platform: BotPlatform,
+    channelId: string,
+    messageId: string,
+  ): Promise<{ topic_id: string; root_message_id: string } | null> {
+    return this.db.prepare(
+      "SELECT topic_id, root_message_id FROM ai_message_topics WHERE platform = ? AND channel_id = ? AND message_id = ?",
+    ).bind(platform, channelId, messageId).first<{ topic_id: string; root_message_id: string }>();
+  }
+
+  private async ensureSharedSession(key: string, now = Date.now()): Promise<number> {
+    const existing = await this.state(key, now);
+    if (existing?.enabled === 1) return existing.epoch;
+    await this.db.prepare(
+      `INSERT INTO ai_conversations(session_key, enabled, epoch, expires_at) VALUES (?, 1, 1, ?)
+       ON CONFLICT(session_key) DO UPDATE SET enabled = 1, epoch = CASE WHEN expires_at <= ? THEN epoch + 1 ELSE epoch END, expires_at = excluded.expires_at`,
+    ).bind(key, now + MEMORY_TTL_MS, now).run();
+    const after = await this.state(key, now);
+    return after?.epoch ?? 1;
+  }
+
+  /**
+   * Resolves personal OR Phase-1 multi-user shared topic binding:
+   * - DM or sharedContextMode === "off": strictly personal (guild, channel, user).
+   * - sharedContextMode === "reply_and_thread" (server opted-in):
+   *   1) Discord Thread / Telegram Forum Topic -> shared thread topic.
+   *   2) Reply to an indexed message -> inherits topic_id (cross-user sync, survives restarts).
+   *   3) Reply to an unindexed message -> deterministic topic keyed on replied message ID.
+   *   4) Fresh guild message -> personal session if enabled, or replyable topic seeded by messageId.
+   */
+  async binding(
+    context: ConversationContext,
+    memoryPermitted: boolean,
+    sharedMode: SharedContextMode = "off",
+    now = Date.now(),
+  ): Promise<ConversationBinding | undefined> {
+    const platform: BotPlatform = context.platform === "telegram" ? "telegram" : "discord";
+    if (!context.isDM && memoryPermitted && sharedMode === "reply_and_thread"
+      && scopeToken(context.guildId) && id(context.channelId) && id(context.userId)) {
+      let sharedKey: string | null = null;
+      let rootMessageId = context.messageId ?? context.channelId;
+
+      if (context.isThread || context.threadId) {
+        const threadScope = context.threadId ?? context.channelId;
+        sharedKey = await hashGatewayMessageId(`shared_topic:${platform}:${context.guildId}:thread:${threadScope}`);
+        rootMessageId = threadScope;
+      } else if (context.replyToMessageId && id(context.replyToMessageId)) {
+        const parent = await this.lookupMessageTopic(platform, context.channelId, context.replyToMessageId);
+        if (parent) {
+          sharedKey = parent.topic_id;
+          rootMessageId = parent.root_message_id;
+        } else {
+          sharedKey = await hashGatewayMessageId(`shared_topic:${platform}:${context.guildId}:reply:${context.channelId}:${context.replyToMessageId}`);
+          rootMessageId = context.replyToMessageId;
+        }
+      } else if (context.messageId && id(context.messageId)) {
+        // Fresh guild message under shared mode: seed a topic keyed on this message so anyone replying joins seamlessly.
+        const personalKey = await conversationKey(context);
+        const personalState = personalKey ? await this.state(personalKey, now) : null;
+        if (personalState?.enabled === 1 && personalKey) {
+          await this.recordMessageTopic(platform, context.channelId, context.messageId, personalKey, context.messageId, context.userId, now);
+          return { sessionKey: personalKey, epoch: personalState.epoch, shared: false, rootMessageId: context.messageId };
+        }
+        sharedKey = await hashGatewayMessageId(`shared_topic:${platform}:${context.guildId}:reply:${context.channelId}:${context.messageId}`);
+        rootMessageId = context.messageId;
+      }
+
+      if (sharedKey) {
+        const epoch = await this.ensureSharedSession(sharedKey, now);
+        if (context.messageId && id(context.messageId)) {
+          await this.recordMessageTopic(platform, context.channelId, context.messageId, sharedKey, rootMessageId, context.userId, now);
+        }
+        return { sessionKey: sharedKey, epoch, shared: true, rootMessageId };
+      }
+    }
+
+    const key = await conversationKey(context);
+    if (!key) return undefined;
+    const s = memoryPermitted ? await this.state(key, now) : null;
+    if (s?.enabled === 1 && context.messageId && id(context.messageId) && context.channelId && context.userId) {
+      await this.recordMessageTopic(platform, context.channelId, context.messageId, key, context.messageId, context.userId, now).catch(() => undefined);
+    }
+    return { sessionKey: key, epoch: s?.enabled === 1 ? s.epoch : null, shared: false, rootMessageId: context.messageId };
+  }
+
   async history(binding: ConversationBinding, now = Date.now()): Promise<ConversationTurn[]> {
     if (binding.epoch === null) return [];
     const s = await this.state(binding.sessionKey, now);
     if (s?.enabled !== 1 || s.epoch !== binding.epoch) return [];
-    const rows = await this.db.prepare(`SELECT prompt, answer FROM ai_conversation_turns
+    const rows = await this.db.prepare(`SELECT prompt, answer, speaker_label FROM ai_conversation_turns
       WHERE session_key = ? AND epoch = ? AND expires_at > ? ORDER BY created_at, rowid`)
-      .bind(binding.sessionKey, binding.epoch, now).all<{ prompt: string; answer: string }>();
-    const history = rows.results.flatMap(x => [{ role: "user" as const, content: x.prompt }, { role: "assistant" as const, content: x.answer }]);
+      .bind(binding.sessionKey, binding.epoch, now).all<{ prompt: string; answer: string; speaker_label?: string | null }>();
+    const history = rows.results.flatMap(x => [
+      { role: "user" as const, content: x.speaker_label ? `[${x.speaker_label}]: ${x.prompt}` : x.prompt },
+      { role: "assistant" as const, content: x.answer },
+    ]);
     if (new TextEncoder().encode(JSON.stringify(history)).byteLength > MAX_HISTORY_BYTES) throw new Error("Conversation capacity exceeded; use /forget");
     return history;
   }
-  async remember(binding: ConversationBinding, requestKey: string, prompt: string, answer: string, now = Date.now(), context?: ConversationContext): Promise<void> {
+
+  async remember(
+    binding: ConversationBinding,
+    requestKey: string,
+    prompt: string,
+    answer: string,
+    now = Date.now(),
+    context?: ConversationContext,
+    speaker?: { id?: string; label?: string },
+  ): Promise<void> {
     if (binding.epoch === null) return;
-    await this.db.prepare(`INSERT OR IGNORE INTO ai_conversation_turns(request_key, session_key, epoch, prompt, answer, created_at, expires_at)
-      SELECT ?, session_key, epoch, ?, ?, ?, MIN(expires_at, ?) FROM ai_conversations
+    await this.db.prepare(`INSERT OR IGNORE INTO ai_conversation_turns(request_key, session_key, epoch, prompt, answer, speaker_id, speaker_label, created_at, expires_at)
+      SELECT ?, session_key, epoch, ?, ?, ?, ?, ?, MIN(expires_at, ?) FROM ai_conversations
       WHERE session_key = ? AND epoch = ? AND enabled = 1 AND expires_at > ?
         AND NOT EXISTS (SELECT 1 FROM bot_ai_settings WHERE scope_id = 'global' AND ai_enabled != 1)
-        AND (? IS NULL OR EXISTS (SELECT 1 FROM bot_ai_settings WHERE scope_id = ? AND memory_enabled = 1 AND ai_enabled = 1
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM bot_ai_settings WHERE scope_id = ? AND memory_enabled = 1 AND ai_enabled = 1 AND blocked = 0
           AND (allowed_channels = '[]' OR EXISTS(SELECT 1 FROM json_each(allowed_channels) WHERE value = ?))))`)
-      .bind(requestKey, prompt, answer, now, now + MEMORY_TTL_MS, binding.sessionKey, binding.epoch, now,
-        context?.isDM ? null : context?.guildId ?? null, context?.guildId ?? null, context?.channelId ?? null).run();
+      .bind(
+        requestKey,
+        prompt,
+        answer,
+        speaker?.id ?? null,
+        speaker?.label ?? null,
+        now,
+        now + MEMORY_TTL_MS,
+        binding.sessionKey,
+        binding.epoch,
+        now,
+        context?.isDM ? null : context?.guildId ?? null,
+        context?.guildId ?? null,
+        context?.channelId ?? null,
+      ).run();
   }
+
   async lock(key: string, requestKey: string, now = Date.now()): Promise<boolean> {
     // A duplicate of the same request cannot steal a live lock either.
     const result = await this.db.prepare(`INSERT INTO ai_conversation_locks(session_key, request_key, lease_until) SELECT ?, ?, ? WHERE NOT EXISTS (
@@ -83,13 +242,16 @@ export class Conversations {
       WHERE ai_conversation_locks.lease_until < ?`).bind(key, requestKey, now + AI_JOB_LEASE_MS, requestKey, key, now).run();
     return result.meta.changes === 1;
   }
+
   async renewLock(key: string, requestKey: string, now = Date.now()): Promise<void> {
     await this.db.prepare("UPDATE ai_conversation_locks SET lease_until = ? WHERE session_key = ? AND request_key = ?")
       .bind(now + AI_JOB_LEASE_MS, key, requestKey).run();
   }
+
   async unlock(key: string, requestKey: string): Promise<void> {
     await this.db.prepare("DELETE FROM ai_conversation_locks WHERE session_key = ? AND request_key = ?").bind(key, requestKey).run();
   }
+
   async controls(binding: ConversationBinding, now = Date.now()): Promise<Array<Record<string, unknown>>> {
     if (binding.epoch === null) return [];
     const s = await this.state(binding.sessionKey, now);
@@ -103,11 +265,13 @@ export class Conversations {
     ] }];
   }
 }
+
 interface ConversationInteraction {
   type: number; guild_id?: string; channel_id?: string; user?: { id?: string }; member?: { user?: { id?: string } };
   data?: { name?: string; custom_id?: string; options?: Array<{ name?: string; value?: unknown }>;
     components?: Array<{ components?: Array<{ custom_id?: string; value?: string }> }> };
 }
+
 export async function handleConversationInteraction(data: ConversationInteraction, env: Env): Promise<{ response: Response } | { prompt: string }> {
   const context = { isDM: !data.guild_id, guildId: data.guild_id, channelId: data.channel_id,
     userId: data.guild_id ? data.member?.user?.id : data.user?.id };
@@ -118,7 +282,7 @@ export async function handleConversationInteraction(data: ConversationInteractio
     await store.forget(key);
     return { response: notice("Đã xóa memory của bạn trong kênh này và bắt đầu cuộc trò chuyện mới. Request đang xử lý trước đó không được ghi lại vào memory mới; nội dung đã gửi trên Discord không bị xóa.") };
   }
-  const policy = await getAIPolicy(env.LLM_USAGE_DB, context);
+  const policy = await getExtendedAIPolicy(env.LLM_USAGE_DB, context);
   if (data.type === 2 && data.data?.name === "memory") {
     const action = data.data.options?.find(x => x.name === "action")?.value ?? "status";
     if (action === "off") {
@@ -131,7 +295,7 @@ export async function handleConversationInteraction(data: ConversationInteractio
       if ((await store.state(key))?.enabled !== 1) await store.setEnabled(key, true);
     } else if (action !== "status") return { response: notice("Dùng /memory on, off hoặc status.") };
     const state = await store.state(key);
-    return { response: notice(`Memory của bạn trong kênh này: ${state?.enabled === 1 ? "bật" : "tắt"}; chính sách server/AI: ${policy.memoryEnabled && policy.allowed ? "cho phép" : "không cho phép"}. Opt-in tối đa 24 giờ, không tự gia hạn; dùng /forget để xóa. Chỉ lưu lượt chat đã che khóa bí mật và gửi thành công, không đọc chat nền hay kênh khác.`) };
+    return { response: notice(`Memory của bạn trong kênh này: ${state?.enabled === 1 ? "bật" : "tắt"}; chính sách server/AI: ${policy.memoryEnabled && policy.allowed ? "cho phép" : "không cho phép"}; ngữ cảnh chung (Reply & Thread): ${policy.sharedContextMode === "reply_and_thread" ? "bật" : "tắt"}. Opt-in tối đa 24 giờ, không tự gia hạn; dùng /forget để xóa. Chỉ lưu lượt chat đã che khóa bí mật và gửi thành công, không đọc chat nền hay kênh khác.`) };
   }
   const match = data.data?.custom_id?.match(/^chat:(continue|forget|send):([0-9a-f]{32})$/);
   if (!match || ![3, 5].includes(data.type)) return { response: notice("Nút hội thoại không hợp lệ.") };

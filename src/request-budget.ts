@@ -35,15 +35,23 @@ export interface JobChunkRow {
 export class RequestBudget {
   constructor(readonly db: D1Database) {}
 
-  async admit(key: string, guildId: string, exempt = false, now = new Date(), conversation?: { sessionKey: string; epoch: number | null }): Promise<"accepted" | "duplicate" | "limited" | "busy"> {
+  async admit(
+    key: string,
+    guildId: string,
+    exempt = false,
+    now = new Date(),
+    conversation?: { sessionKey: string; epoch: number | null },
+    dailyLimit = DAILY_REQUEST_LIMIT,
+  ): Promise<"accepted" | "duplicate" | "limited" | "busy"> {
     const day = vietnamDate(now);
+    const effectiveLimit = Math.max(1, Math.min(DAILY_REQUEST_LIMIT, Math.trunc(dailyLimit)));
     const results = await this.db.batch([
       this.db.prepare("INSERT OR IGNORE INTO daily_ai_requests(guild_id, day) VALUES (?, ?)").bind(guildId, day),
       this.db.prepare(`INSERT OR IGNORE INTO ai_jobs(request_key, guild_id, day, exempt, created_at, session_key, conversation_epoch)
         SELECT ?, guild_id, day, ?, ?, ?, ? FROM daily_ai_requests
         WHERE guild_id = ? AND day = ? AND (request_count < ? OR ? = 1)
           AND (? IS NULL OR (SELECT COUNT(*) FROM ai_jobs WHERE session_key = ? AND status != 'completed') < 3)`)
-        .bind(key, exempt ? 1 : 0, now.getTime(), conversation?.sessionKey ?? null, conversation?.epoch ?? null, guildId, day, DAILY_REQUEST_LIMIT, exempt ? 1 : 0, conversation?.sessionKey ?? null, conversation?.sessionKey ?? null),
+        .bind(key, exempt ? 1 : 0, now.getTime(), conversation?.sessionKey ?? null, conversation?.epoch ?? null, guildId, day, effectiveLimit, exempt ? 1 : 0, conversation?.sessionKey ?? null, conversation?.sessionKey ?? null),
     ]);
     if (results[1].meta.changes === 1) return "accepted";
     if (await this.get(key)) return "duplicate";
@@ -121,6 +129,7 @@ export class RequestBudget {
     discordMessageId?: string,
     now = Date.now(),
     sessionKey?: string,
+    topicMark?: { platform: "discord" | "telegram"; channelId: string; topicId: string; rootMessageId: string },
   ): Promise<void> {
     const statements = [
       this.db.prepare(
@@ -134,6 +143,14 @@ export class RequestBudget {
       statements.push(
         this.db.prepare("UPDATE ai_conversation_locks SET lease_until = ? WHERE session_key = ? AND request_key = ?")
           .bind(now + AI_JOB_LEASE_MS, sessionKey, key),
+      );
+    }
+    if (topicMark && discordMessageId) {
+      statements.push(
+        this.db.prepare(
+          `INSERT OR IGNORE INTO ai_message_topics(platform, channel_id, message_id, topic_id, root_message_id, speaker_id, created_at)
+           VALUES (?, ?, ?, ?, ?, 'bot', ?)`,
+        ).bind(topicMark.platform, topicMark.channelId, discordMessageId, topicMark.topicId, topicMark.rootMessageId, now),
       );
     }
     await this.db.batch(statements);

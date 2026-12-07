@@ -1,4 +1,4 @@
-import { userTier } from "./permissions";
+import { hasCapability, type ManagerCapability } from "./permissions";
 
 export class AdminError extends Error {}
 export { AdminError as DiscordAdminError };
@@ -72,11 +72,17 @@ function memberPermissions(member: GuildMember, roles: GuildRole[], guildId: str
   return roles.filter(role => ids.has(role.id)).reduce((bits, role) => bits | BigInt(role.permissions), 0n);
 }
 function hasPermission(bits: bigint, required: bigint) { return (bits & DiscordPermission.ADMINISTRATOR) !== 0n || (bits & required) === required; }
-export async function authorizeGuildAdministration(interaction: AdminInteraction, env: AdminEnv, requiredPermission: bigint, fetcher: typeof fetch = fetch): Promise<GuildAuthorization> {
+export async function authorizeGuildAdministration(
+  interaction: AdminInteraction,
+  env: AdminEnv,
+  requiredPermission: bigint,
+  fetcher: typeof fetch = fetch,
+  requiredCapability: ManagerCapability = "use_moderation",
+): Promise<GuildAuthorization> {
   const actorId = interaction.member?.user?.id ?? ""; const guildId = interaction.guild_id ?? "";
   if (interaction.user && interaction.user.id !== actorId) throw new AdminError("Ngữ cảnh danh tính không hợp lệ.");
   if (!validDiscordId(actorId) || !validDiscordId(guildId)) throw new AdminError("Thao tác quản trị chỉ dùng trong server.");
-  if (await userTier(env, env.LLM_USAGE_DB, actorId) === "user") throw new AdminError("Chỉ chủ bot hoặc người quản lí do chủ bot cấp được thao tác.");
+  if (!await hasCapability(env, env.LLM_USAGE_DB, actorId, requiredCapability, guildId)) throw new AdminError("Chỉ chủ bot hoặc người quản lí do chủ bot cấp quyền tính năng này tại server mới được thao tác.");
   const rest = new DiscordAdminREST(env.DISCORD_BOT_TOKEN, fetcher);
   const me = await rest.request<{ id: string }>("GET", "/users/@me");
   if (!validDiscordId(me.id)) throw new AdminError("Không xác minh được danh tính bot.");
@@ -125,7 +131,8 @@ export async function createPendingAction(env: AdminEnv, auth: GuildAuthorizatio
 }
 export async function readPendingAction(env: AdminEnv, interaction: AdminInteraction, id: string, kind: string): Promise<PendingAction> {
   const actor = interaction.member?.user?.id ?? ""; const guild = interaction.guild_id ?? "";
-  if ((interaction.user && interaction.user.id !== actor) || !/^[a-f0-9-]{36}$/.test(id) || !validDiscordId(actor) || !validDiscordId(guild) || await userTier(env, env.LLM_USAGE_DB, actor) === "user") throw new AdminError("Không được xác nhận thao tác này.");
+  const cap = kind.startsWith("automod") ? "use_automod" : "use_moderation";
+  if ((interaction.user && interaction.user.id !== actor) || !/^[a-f0-9-]{36}$/.test(id) || !validDiscordId(actor) || !validDiscordId(guild) || !await hasCapability(env, env.LLM_USAGE_DB, actor, cap, guild)) throw new AdminError("Không được xác nhận thao tác này.");
   const action = await env.LLM_USAGE_DB.prepare("SELECT * FROM bot_admin_actions WHERE id=? AND actor_id=? AND guild_id=? AND kind=? AND status='pending' AND expires_at>?").bind(id, actor, guild, kind, Date.now()).first<PendingAction>();
   if (!action) throw new AdminError("Xác nhận đã hết hạn, đã dùng hoặc không thuộc bạn/server này. Tạo lại lệnh để xem trước.");
   return action;

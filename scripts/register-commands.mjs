@@ -6,6 +6,7 @@ export function commandDefinitions(scope) {
   if (!['guild', 'global'].includes(scope)) throw new Error('REGISTER_SCOPE must be guild or global');
   return [
     { name: 'panel', description: 'Control panel của chủ bot (chỉ trong DM)' },
+    { name: 'admin-panel', description: 'Panel quản lí theo quyền được chủ bot cấp (chỉ trong DM)' },
     { name: 'settings', description: 'Panel AI/memory/kênh của server, dành cho owner hoặc quản lí bot' },
     { name: 'ai-control', description: 'Chủ bot tạm dừng/bật lại AI toàn bot trong DM; cần xác nhận' },
     { name: 'dashboard', description: 'Thống kê vận hành không chứa nội dung chat; owner/quản lí bot' },
@@ -54,9 +55,9 @@ export function commandDefinitions(scope) {
       ] },
     ] },
   ].map(command => scope === 'global' ? { ...command,
-    contexts: ['panel', 'ai-control'].includes(command.name) ? [1] : ['automod', 'moderate', 'settings'].includes(command.name) ? [0] : [0, 1],
+    contexts: ['panel', 'admin-panel', 'ai-control'].includes(command.name) ? [1] : ['automod', 'moderate', 'settings'].includes(command.name) ? [0] : [0, 1],
     integration_types: [0] } : command)
-    .filter(command => scope !== 'guild' || !['panel','ai-control'].includes(command.name));
+    .filter(command => scope !== 'guild' || !['panel', 'admin-panel', 'ai-control'].includes(command.name));
 }
 
 /** Operational entry point. Importing definitions for tests never registers remotely. */

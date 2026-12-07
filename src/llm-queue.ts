@@ -1,6 +1,6 @@
 import { failureDetails } from "./failure-details";
-import { Conversations, MAX_HISTORY_BYTES } from "./conversations";
-import { getAIPolicy } from "./bot-settings";
+import { Conversations, formatSpeakerLabel, MAX_HISTORY_BYTES } from "./conversations";
+import { getAIPolicy, getExtendedAIPolicy } from "./bot-settings";
 import { APIProvider } from "./api-provider";
 import {
   extractCodeAttachments,
@@ -38,7 +38,11 @@ export interface LLMQueueMessage extends ChatContext {
   requestKey: string;
   prompt: string;
   messageId?: string;
+  threadId?: string;
   userId?: string;
+  speakerName?: string;
+  sharedTopic?: boolean;
+  rootMessageId?: string;
   applicationId?: string;
   interactionToken?: string;
   images?: ImageAttachmentRef[];
@@ -75,7 +79,14 @@ function jobPlatform(job: LLMQueueMessage): BotPlatform {
 }
 
 function policyContextForJob(job: LLMQueueMessage): ChatContext {
-  return jobPlatform(job) === "telegram" ? { isDM: true } : job;
+  if (jobPlatform(job) === "telegram") {
+    return {
+      isDM: Boolean(job.isDM),
+      guildId: job.isDM ? undefined : job.guildId,
+      channelId: job.channelId,
+    };
+  }
+  return job;
 }
 
 async function isDMRevoked(env: Env, job: LLMQueueMessage): Promise<boolean> {
@@ -128,6 +139,7 @@ async function sendSingleChunk(
     const res = await sendTelegramChunk(job.channelId, chunk, env.TELEGRAM_BOT_TOKEN, deliveryFetch, {
       seq,
       replyToMessageId: job.messageId,
+      threadId: job.threadId,
       attachments,
       deadline,
       wait,
@@ -209,6 +221,16 @@ export async function handleLLMQueueMessage(
       continue;
     }
 
+    const speakerLabel = formatSpeakerLabel(job.userId, job.speakerName);
+    const buildTopicMark = (shouldIndex: boolean) => shouldIndex && binding && job.channelId && (job.sharedTopic || binding.epoch !== null)
+      ? {
+        platform,
+        channelId: job.channelId,
+        topicId: binding.sessionKey,
+        rootMessageId: job.rootMessageId ?? job.messageId ?? job.channelId,
+      }
+      : undefined;
+
     const clearProgressReaction = async (): Promise<void> => {
       if (platform === "discord" && job.messageId && job.channelId) {
         await removeMessageReaction(job.channelId, job.messageId, "⏳", env.DISCORD_BOT_TOKEN, fetcher);
@@ -256,7 +278,7 @@ export async function handleLLMQueueMessage(
         let completedInline = false;
 
         try {
-          const policy = await getAIPolicy(env.LLM_USAGE_DB, policyCtx);
+          const policy = await getExtendedAIPolicy(env.LLM_USAGE_DB, policyCtx);
           if (!policy.allowed) {
             content = AI_PAUSED;
             outcome = "paused";
@@ -267,20 +289,27 @@ export async function handleLLMQueueMessage(
             let resolvedImages: LLMImagePart[] = [];
             let effectivePrompt = job.prompt;
             if (job.images?.length) {
-              try {
-                const fetched = await fetchValidatedImages(job.images, {
-                  fetcher,
-                  telegramBotToken: env.TELEGRAM_BOT_TOKEN,
-                });
-                resolvedImages = fetched.map(img => ({ dataUrl: img.dataUrl, mimeType: img.mimeType }));
-                if (!resolvedImages.length) {
-                  effectivePrompt = `${job.prompt}\n[Hệ thống: không đọc được hình ảnh đính kèm do vượt giới hạn dung lượng/định dạng.]`;
+              if (!policy.visionEnabled) {
+                effectivePrompt = `${job.prompt}\n[Hệ thống: tính năng đọc hình ảnh đang tắt tại nhóm/server này.]`;
+              } else {
+                try {
+                  const fetched = await fetchValidatedImages(job.images, {
+                    fetcher,
+                    telegramBotToken: env.TELEGRAM_BOT_TOKEN,
+                  });
+                  resolvedImages = fetched.map(img => ({ dataUrl: img.dataUrl, mimeType: img.mimeType }));
+                  if (!resolvedImages.length) {
+                    effectivePrompt = `${job.prompt}\n[Hệ thống: không đọc được hình ảnh đính kèm do vượt giới hạn dung lượng/định dạng.]`;
+                  }
+                } catch {
+                  console.error(JSON.stringify({ component: "ai", category: "image_fetch_unavailable" }));
+                  effectivePrompt = `${job.prompt}\n[Hệ thống: không tải được hình ảnh đính kèm để phân tích.]`;
                 }
-              } catch {
-                console.error(JSON.stringify({ component: "ai", category: "image_fetch_unavailable" }));
-                effectivePrompt = `${job.prompt}\n[Hệ thống: không tải được hình ảnh đính kèm để phân tích.]`;
               }
             }
+            const llmPrompt = job.sharedTopic && speakerLabel
+              ? `[${speakerLabel}]: ${effectivePrompt}`
+              : effectivePrompt;
 
             // Every actual provider fetch rechecks pause; do not dispatch a retry after pause.
             const aiFetch: typeof fetch = async (input, init) => {
@@ -304,7 +333,7 @@ export async function handleLLMQueueMessage(
                 limit: platformLimit,
                 ...dependencies.streamChunkerOptions,
               });
-              const codeExtractor = new StreamingCodeFenceExtractor({ platform, env });
+              const codeExtractor = policy.codeFileEnabled ? new StreamingCodeFenceExtractor({ platform, env }) : null;
               const streamAbort = new AbortController();
               const deliveryFetch = makeDeliveryFetch(env, conversations, job, binding, "answered", fetcher);
               let nextSeq = await budget.nextChunkSeq(job.requestKey);
@@ -364,6 +393,7 @@ export async function handleLLMQueueMessage(
                 redacted: string,
                 components?: Array<Record<string, unknown>>,
                 attachments?: CodeAttachment[],
+                indexTopic = seq === 0,
               ): Promise<boolean> => {
                 if (sentCount > 0 && chunkDelayMs > 0) {
                   const elapsed = Date.now() - lastSendAt;
@@ -381,7 +411,14 @@ export async function handleLLMQueueMessage(
                     wait,
                     attachments,
                   );
-                  await budget.markChunkSent(job.requestKey, seq, res.discordMessageId, Date.now(), binding?.sessionKey);
+                  await budget.markChunkSent(
+                    job.requestKey,
+                    seq,
+                    res.discordMessageId,
+                    Date.now(),
+                    binding?.sessionKey,
+                    buildTopicMark(indexTopic),
+                  );
                   sentCount += 1;
                   lastSendAt = Date.now();
                   return true;
@@ -456,7 +493,7 @@ export async function handleLLMQueueMessage(
               try {
                 await provider.stream(
                   {
-                    prompt: effectivePrompt,
+                    prompt: llmPrompt,
                     ...(history.length ? { history } : {}),
                     ...(resolvedImages.length ? { images: resolvedImages } : {}),
                   },
@@ -464,8 +501,12 @@ export async function handleLLMQueueMessage(
                     signal: streamAbort.signal,
                     onDelta: async (delta) => {
                       if (getStop()) { streamAbort.abort(); return; }
-                      const segment = codeExtractor.push(delta);
-                      await emitTextAndAttachments(segment.text, segment.attachments, segment.trailingText);
+                      if (codeExtractor) {
+                        const segment = codeExtractor.push(delta);
+                        await emitTextAndAttachments(segment.text, segment.attachments, segment.trailingText);
+                      } else {
+                        await emitTextAndAttachments(delta, []);
+                      }
                     },
                   },
                 );
@@ -482,7 +523,7 @@ export async function handleLLMQueueMessage(
 
               // Handle clean stream completion or limit_reached flush of buffered redacted text.
               if (!providerError && (getStop() === null || getStop() === "limit_reached")) {
-                const tailSegment = codeExtractor.flush();
+                const tailSegment = codeExtractor ? codeExtractor.flush() : { text: "", attachments: [] as CodeAttachment[] };
                 if (tailSegment.text) chunker.push(tailSegment.text);
                 const finalAttachments = tailSegment.attachments;
                 const finalParts = chunker.flush();
@@ -517,6 +558,7 @@ export async function handleLLMQueueMessage(
                         item.redacted,
                         isLast && finalComponents.length ? finalComponents : undefined,
                         isLast && finalAttachments.length ? finalAttachments : undefined,
+                        item.seq === 0 || isLast,
                       );
                       if (!ok) break;
                     }
@@ -534,6 +576,7 @@ export async function handleLLMQueueMessage(
                           memoryParts.join("\n"),
                           Date.now(),
                           policyCtx,
+                          { id: job.userId, label: job.sharedTopic ? speakerLabel : undefined },
                         );
                       } catch {
                         console.error(JSON.stringify({ component: "ai", category: "memory_write_unavailable" }));
@@ -553,6 +596,7 @@ export async function handleLLMQueueMessage(
                       item.redacted,
                       undefined,
                       isLast && finalAttachments.length ? finalAttachments : undefined,
+                      item.seq === 0 || isLast,
                     );
                     if (!ok) break;
                   }
@@ -633,7 +677,7 @@ export async function handleLLMQueueMessage(
               // Compatibility path for providers exposing only complete() (e.g. unit test mocks).
               const result = redactSecrets(
                 await provider.complete({
-                  prompt: effectivePrompt,
+                  prompt: llmPrompt,
                   ...(history.length ? { history } : {}),
                   ...(resolvedImages.length ? { images: resolvedImages } : {}),
                 }),
@@ -689,7 +733,7 @@ export async function handleLLMQueueMessage(
       let outcome = row.outcome;
       let streamState = row.stream_state;
       let content = row.content;
-      const policy = await getAIPolicy(env.LLM_USAGE_DB, policyCtx);
+      const policy = await getExtendedAIPolicy(env.LLM_USAGE_DB, policyCtx);
 
       if (binding?.epoch !== null && binding?.epoch !== undefined && outcome === "answered") {
         const current = await conversations.state(binding.sessionKey);
@@ -726,7 +770,7 @@ export async function handleLLMQueueMessage(
       let pending = await budget.pendingChunks(job.requestKey);
       let pendingAttachments: CodeAttachment[] = [];
       if (!pending.length && content) {
-        const extracted = outcome === "answered"
+        const extracted = outcome === "answered" && policy.codeFileEnabled
           ? extractCodeAttachments(content, { platform, env })
           : { text: content, attachments: [], skippedOversize: 0 };
         pendingAttachments = extracted.attachments;
@@ -770,7 +814,14 @@ export async function handleLLMQueueMessage(
             wait,
             isLast && pendingAttachments.length ? pendingAttachments : undefined,
           );
-          await budget.markChunkSent(job.requestKey, item.seq, res.discordMessageId, Date.now(), binding?.sessionKey);
+          await budget.markChunkSent(
+            job.requestKey,
+            item.seq,
+            res.discordMessageId,
+            Date.now(),
+            binding?.sessionKey,
+            buildTopicMark(item.seq === 0 || isLast),
+          );
         }
       } catch (error) {
         console.error(JSON.stringify({ component: "ai", category: `${platform}_delivery_failed`, ...failureDetails(error) }));
@@ -789,7 +840,15 @@ export async function handleLLMQueueMessage(
             if (joined.length <= MAX_HISTORY_BYTES) answerToRemember = joined;
           }
           if (answerToRemember) {
-            await conversations.remember(binding, job.requestKey, redactSecrets(job.prompt, env), answerToRemember, Date.now(), policyCtx);
+            await conversations.remember(
+              binding,
+              job.requestKey,
+              redactSecrets(job.prompt, env),
+              answerToRemember,
+              Date.now(),
+              policyCtx,
+              { id: job.userId, label: job.sharedTopic ? speakerLabel : undefined },
+            );
           }
         } catch {
           console.error(JSON.stringify({ component: "ai", category: "memory_write_unavailable" }));

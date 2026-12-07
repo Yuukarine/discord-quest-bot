@@ -1,4 +1,4 @@
-import { userTier } from "./permissions";
+import { hasCapability } from "./permissions";
 import { adminNotice, authorizeGuildAdministration, claimPendingAction, createPendingAction, DiscordPermission, finishPendingAction, readPendingAction, validDiscordId,
   type AdminEnv, type AdminInteraction, type GuildAuthorization, type PendingAction } from "./discord-admin";
 
@@ -7,7 +7,7 @@ type Setup = { preset: "mentions"; limit: number } | { preset: "keywords"; keywo
 const names = { mentions: "bot-ai:mentions", keywords: "bot-ai:keywords" };
 const buttons = (components: unknown[]) => [{ type: 1, components }];
 const button = (label: string, custom_id: string, style = 2) => ({ type: 2, label, custom_id, style });
-const authFor = (i: AdminInteraction, e: AdminEnv, f: typeof fetch) => authorizeGuildAdministration(i, e, DiscordPermission.MANAGE_GUILD, f);
+const authFor = (i: AdminInteraction, e: AdminEnv, f: typeof fetch) => authorizeGuildAdministration(i, e, DiscordPermission.MANAGE_GUILD, f, "use_automod");
 const path = (guild: string) => `/guilds/${guild}/auto-moderation/rules`;
 function setup(value: unknown): Setup {
   const p = value as Record<string, unknown> | null;
@@ -52,7 +52,7 @@ async function disablePreview(interaction: AdminInteraction, env: AdminEnv, fetc
 export async function openAutoModKeywords(interaction: AdminInteraction, env: AdminEnv): Promise<Response> {
   // Only opening a form: guild+bot-role gate is fast; full live Discord authorization happens on submit and confirm.
   const actor = interaction.member?.user?.id;
-  if (!validDiscordId(interaction.guild_id) || !validDiscordId(actor) || interaction.user || await userTier(env, env.LLM_USAGE_DB, actor) === "user") return adminNotice("Form AutoMod chỉ dành cho owner/manager trong server.");
+  if (!validDiscordId(interaction.guild_id) || !validDiscordId(actor) || interaction.user || !await hasCapability(env, env.LLM_USAGE_DB, actor, "use_automod", interaction.guild_id)) return adminNotice("Form AutoMod chỉ dành cho owner hoặc người quản lí được cấp quyền AutoMod trong server.");
   return new Response(JSON.stringify({ type: 9, data: { custom_id: "automod:keywords-modal", title: "AutoMod · Chặn từ khoá",
     components: [{ type: 1, components: [{ type: 4, custom_id: "keywords", label: "Các từ khoá, phân cách bằng dấu phẩy", style: 2, min_length: 1, max_length: 1500, required: true }] }] } }), { headers: { "Content-Type": "application/json" } });
 }

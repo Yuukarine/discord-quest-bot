@@ -1,9 +1,13 @@
-import { getAIPolicy } from "./bot-settings";
+import { getExtendedAIPolicy } from "./bot-settings";
 import { PLATFORM_MAX_FILE_BYTES, type CodeAttachment } from "./code-attachments";
-import { Conversations } from "./conversations";
+import { Conversations, conversationKey } from "./conversations";
 import { hashGatewayMessageId } from "./gateway-auth";
 import type { Env, LLMQueueMessage } from "./llm-queue";
-import type { UserTier } from "./permissions";
+import {
+  effectiveManagerCapabilities,
+  MANAGER_CAPABILITIES,
+  type UserTier,
+} from "./permissions";
 import { DAILY_REQUEST_LIMIT, RequestBudget } from "./request-budget";
 import type { ImageAttachmentRef } from "./vision";
 
@@ -106,6 +110,7 @@ export async function sendTelegramChunk(
   options: {
     seq: number;
     replyToMessageId?: string;
+    threadId?: string;
     attachments?: CodeAttachment[];
     replyMarkup?: Record<string, unknown>;
     deadline?: number;
@@ -118,6 +123,9 @@ export async function sendTelegramChunk(
   const replyParams = options.seq === 0 && options.replyToMessageId && /^\d{1,20}$/.test(options.replyToMessageId)
     ? { reply_parameters: { message_id: Number(options.replyToMessageId), allow_sending_without_reply: true } }
     : {};
+  const threadParams = options.threadId && /^\d{1,20}$/.test(options.threadId)
+    ? { message_thread_id: Number(options.threadId) }
+    : {};
 
   let lastMessageId: string | undefined;
   if (text.trim()) {
@@ -129,6 +137,7 @@ export async function sendTelegramChunk(
         text: text.slice(0, 4096),
         disable_web_page_preview: true,
         ...replyParams,
+        ...threadParams,
         ...(options.replyMarkup ? { reply_markup: options.replyMarkup } : {}),
       }),
       fetcher,
@@ -145,6 +154,9 @@ export async function sendTelegramChunk(
     const form = new FormData();
     form.append("chat_id", chatId);
     form.append("caption", `📎 ${file.filename} (${file.lineCount} dòng)`);
+    if (options.threadId && /^\d{1,20}$/.test(options.threadId)) {
+      form.append("message_thread_id", options.threadId);
+    }
     if (!lastMessageId && options.seq === 0 && options.replyToMessageId && /^\d{1,20}$/.test(options.replyToMessageId)) {
       form.append("reply_parameters", JSON.stringify({ message_id: Number(options.replyToMessageId), allow_sending_without_reply: true }));
     }
@@ -160,12 +172,13 @@ interface TelegramUpdate {
   update_id?: number;
   message?: {
     message_id?: number;
-    from?: { id?: number; is_bot?: boolean };
+    message_thread_id?: number;
+    from?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
     chat?: { id?: number; type?: string };
     text?: string;
     caption?: string;
     photo?: Array<{ file_id?: string; file_size?: number }>;
-    reply_to_message?: { from?: { is_bot?: boolean; username?: string } };
+    reply_to_message?: { message_id?: number; from?: { is_bot?: boolean; username?: string } };
   };
   callback_query?: {
     id?: string;
@@ -211,11 +224,33 @@ function extractTelegramPhotoRefs(message: NonNullable<TelegramUpdate["message"]
   return best?.file_id ? [{ telegramFileId: best.file_id, mimeType: "image/jpeg" }] : [];
 }
 
+function telegramSpeakerName(from?: NonNullable<TelegramUpdate["message"]>["from"]): string | undefined {
+  if (!from) return undefined;
+  const full = [from.first_name, from.last_name].filter(Boolean).join(" ").trim() || from.username || "";
+  const safe = full.replace(/[\r\n\t\[\]<>@#`]/g, " ").replace(/\s+/g, " ").trim().slice(0, 32);
+  return safe || undefined;
+}
+
 async function telegramPanelText(db: D1Database): Promise<string> {
-  const rows = await db.prepare("SELECT user_id FROM bot_managers WHERE user_id LIKE 'tg:%' ORDER BY created_at DESC LIMIT 25")
-    .all<{ user_id: string }>();
-  const list = rows.results.map(r => `• ${r.user_id.slice(3)}`).join("\n") || "Chưa cấp quyền quản lí Telegram cho ai.";
-  return `Yuuka · Control Panel (Telegram Owner DM)\nNgười quản lí:\n${list}\n\nQuota nhóm: ${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")} request AI/ngày (00:00 Việt Nam). Owner/manager miễn quota.\nDùng /grant <user_id> hoặc /revoke <user_id> trong DM này để mở nút xác nhận.`;
+  const rows = await db.prepare(
+    `SELECT m.user_id, p.preset, p.allowed_scopes
+     FROM bot_managers m
+     LEFT JOIN bot_manager_profiles p ON p.user_id = m.user_id
+     WHERE m.user_id LIKE 'tg:%'
+     ORDER BY m.created_at DESC LIMIT 25`,
+  ).all<{ user_id: string; preset?: string | null; allowed_scopes?: string | null }>();
+  const list = rows.results.map(r => {
+    const scopeSummary = !r.allowed_scopes || r.allowed_scopes === "*" ? "Mọi nhóm" : "Giới hạn phạm vi";
+    return `• ${r.user_id.slice(3)} (${r.preset ?? "moderator"} · ${scopeSummary})`;
+  }).join("\n") || "Chưa cấp quyền quản lí Telegram cho ai.";
+  return `Yuuka · Control Panel (Telegram Owner DM)\nNgười quản lí:\n${list}\n\nQuota mặc định nhóm: ${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")} request AI/ngày (00:00 Việt Nam). Owner/manager miễn quota.\nDùng /grant <user_id> hoặc /revoke <user_id> trong DM này để mở nút xác nhận. Chỉnh chi tiết 12 quyền trong Discord Owner DM (/panel).`;
+}
+
+async function telegramManagerPanelText(db: D1Database, userId: string): Promise<string> {
+  const info = await effectiveManagerCapabilities(db, tgManagerKey(userId));
+  if (!info) return "Bạn chưa được chủ bot cấp quyền quản lí Telegram.";
+  const scopes = info.profile.allowedScopes === "*" ? "Mọi nhóm được phép" : info.profile.allowedScopes.join(", ");
+  return `Yuuka · Manager Panel (Telegram DM)\nPreset: ${info.profile.preset}\nQuyền hiệu lực: ${info.effective.size}/${MANAGER_CAPABILITIES.length}\nPhạm vi nhóm: ${scopes}\nLưu ý: chỉ chủ bot mới được cấp/thu hồi Manager hoặc mở lại AI toàn cục.`;
 }
 
 export async function handleTelegramWebhook(
@@ -238,10 +273,11 @@ export async function handleTelegramWebhook(
     return new Response("Invalid JSON", { status: 400 });
   }
 
-  const replyText = async (chatId: string, text: string, replyTo?: string, replyMarkup?: Record<string, unknown>) => {
+  const replyText = async (chatId: string, text: string, replyTo?: string, replyMarkup?: Record<string, unknown>, threadId?: string) => {
     await sendTelegramChunk(chatId, text, env.TELEGRAM_BOT_TOKEN, fetcher, {
       seq: 0,
       replyToMessageId: replyTo,
+      threadId,
       replyMarkup,
     });
   };
@@ -303,6 +339,13 @@ export async function handleTelegramWebhook(
   const userId = String(msg.from.id);
   const chatId = String(msg.chat.id);
   const messageId = String(msg.message_id);
+  const threadId = typeof msg.message_thread_id === "number" && Number.isFinite(msg.message_thread_id)
+    ? String(msg.message_thread_id)
+    : undefined;
+  const replyToMessageId = typeof msg.reply_to_message?.message_id === "number" && Number.isFinite(msg.reply_to_message.message_id)
+    ? String(msg.reply_to_message.message_id)
+    : undefined;
+  const speakerName = telegramSpeakerName(msg.from);
   const isDM = msg.chat.type === "private";
   const rawText = (msg.text ?? msg.caption ?? "").trim();
 
@@ -322,15 +365,21 @@ export async function handleTelegramWebhook(
   const commandArg = (cmdMatch?.[2] ?? "").trim();
 
   if (command === "ping") {
-    await replyText(chatId, "Pong!", messageId);
+    await replyText(chatId, "Pong!", messageId, undefined, threadId);
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
-  if (command === "panel" && isDM) {
-    if (tier !== "owner") {
-      await replyText(chatId, "Chỉ chủ bot mới được mở panel quản lí.", messageId);
-    } else {
+  if ((command === "panel" || command === "admin-panel") && isDM) {
+    if (tier === "owner" && command === "panel") {
       await replyText(chatId, await telegramPanelText(env.LLM_USAGE_DB), messageId);
+    } else if (tier === "manager" || (tier === "owner" && command === "admin-panel")) {
+      await replyText(
+        chatId,
+        tier === "owner" ? await telegramPanelText(env.LLM_USAGE_DB) : await telegramManagerPanelText(env.LLM_USAGE_DB, userId),
+        messageId,
+      );
+    } else {
+      await replyText(chatId, "Chỉ chủ bot mới được mở panel quản lí.", messageId);
     }
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
@@ -363,29 +412,38 @@ export async function handleTelegramWebhook(
   }
 
   const scope = isDM ? `tg:dm:${userId}` : `tg:${chatId}`;
-  const sessionKey = await hashGatewayMessageId(`conversation:${scope}:${userId}`);
+  const personalKey = await conversationKey({
+    platform: "telegram",
+    guildId: isDM ? undefined : scope,
+    channelId: chatId,
+    isDM,
+    userId,
+  }) ?? await hashGatewayMessageId(`conversation:${scope}:${userId}`);
 
   if (command === "quota" || command === "profile" || command === "status") {
     if (command === "status" && tier === "user") {
-      await replyText(chatId, "/status chỉ dành cho chủ bot và người quản lí bot.", messageId);
+      await replyText(chatId, "/status chỉ dành cho chủ bot và người quản lí bot.", messageId, undefined, threadId);
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
     const label = { owner: "Chủ bot", manager: "Người quản lí", user: "Người dùng" }[tier];
+    const policy = await getExtendedAIPolicy(env.LLM_USAGE_DB, { isDM, guildId: isDM ? undefined : scope, channelId: chatId });
     const used = isDM ? 0 : await new RequestBudget(env.LLM_USAGE_DB).usage(scope);
     const quotaText = isDM
       ? "DM riêng: không tính quota nhóm."
-      : `Nhóm: ${used}/${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")} request AI hôm nay (00:00 giờ Việt Nam).`;
+      : `Nhóm: ${used}/${policy.dailyQuotaLimit.toLocaleString("vi-VN")} request AI hôm nay (00:00 giờ Việt Nam).`;
     await replyText(
       chatId,
       `${label}. ${quotaText} ${tier === "user" ? "Request của bạn tính vào quota nhóm." : "Bạn được miễn quota."}${command === "status" ? ` AI: ${configReady ? "đủ cấu hình" : "chưa đủ cấu hình"}; Delta Force: dormant.` : ""}`,
       messageId,
+      undefined,
+      threadId,
     );
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
   if (command === "forget") {
-    await new Conversations(env.LLM_USAGE_DB).forget(sessionKey);
-    await replyText(chatId, "Đã xóa memory của bạn trong cuộc trò chuyện này.", messageId);
+    await new Conversations(env.LLM_USAGE_DB).forget(personalKey);
+    await replyText(chatId, "Đã xóa memory của bạn trong cuộc trò chuyện này.", messageId, undefined, threadId);
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
@@ -393,15 +451,15 @@ export async function handleTelegramWebhook(
     const store = new Conversations(env.LLM_USAGE_DB);
     const action = (commandArg || "status").toLowerCase();
     if (action === "off") {
-      await store.setEnabled(sessionKey, false);
-      await store.forget(sessionKey);
-      await replyText(chatId, "Đã tắt và xóa memory của bạn trong cuộc trò chuyện này.", messageId);
+      await store.setEnabled(personalKey, false);
+      await store.forget(personalKey);
+      await replyText(chatId, "Đã tắt và xóa memory của bạn trong cuộc trò chuyện này.", messageId, undefined, threadId);
     } else if (action === "on") {
-      if ((await store.state(sessionKey))?.enabled !== 1) await store.setEnabled(sessionKey, true);
-      await replyText(chatId, "Đã bật memory opt-in (24 giờ, không tự gia hạn) cho bạn trong cuộc trò chuyện này.", messageId);
+      if ((await store.state(personalKey))?.enabled !== 1) await store.setEnabled(personalKey, true);
+      await replyText(chatId, "Đã bật memory opt-in (24 giờ, không tự gia hạn) cho bạn trong cuộc trò chuyện này.", messageId, undefined, threadId);
     } else {
-      const state = await store.state(sessionKey);
-      await replyText(chatId, `Memory của bạn tại đây: ${state?.enabled === 1 ? "bật" : "tắt"} (opt-in tối đa 24 giờ, dùng /forget để xóa).`, messageId);
+      const state = await store.state(personalKey);
+      await replyText(chatId, `Memory của bạn tại đây: ${state?.enabled === 1 ? "bật" : "tắt"} (opt-in tối đa 24 giờ, dùng /forget để xóa).`, messageId, undefined, threadId);
     }
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
@@ -409,46 +467,79 @@ export async function handleTelegramWebhook(
   const prompt = extractTelegramPrompt(msg, env.TELEGRAM_BOT_USERNAME);
   if (!prompt || prompt.length > 4000) {
     if (prompt && prompt.length > 4000) {
-      await replyText(chatId, "Câu hỏi vượt giới hạn 4.000 ký tự.", messageId);
+      await replyText(chatId, "Câu hỏi vượt giới hạn 4.000 ký tự.", messageId, undefined, threadId);
     }
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
   if (/^\s*(?:dft|delta force)\b/i.test(prompt)) {
-    await replyText(chatId, "Delta Force đang tạm ngừng triển khai, chờ được cấp API.", messageId);
+    await replyText(chatId, "Delta Force đang tạm ngừng triển khai, chờ được cấp API.", messageId, undefined, threadId);
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
   if (!configReady || !env.LLM_QUEUE) {
-    await replyText(chatId, "Bot chưa cấu hình đủ AI/queue.", messageId);
+    await replyText(chatId, "Bot chưa cấu hình đủ AI/queue.", messageId, undefined, threadId);
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
-  const policy = await getAIPolicy(env.LLM_USAGE_DB, { isDM: true });
+  const policy = await getExtendedAIPolicy(env.LLM_USAGE_DB, {
+    isDM,
+    guildId: isDM ? undefined : scope,
+    channelId: chatId,
+  });
   if (!policy.allowed) {
-    await replyText(chatId, "AI đang tạm dừng toàn hệ thống.", messageId);
+    await replyText(
+      chatId,
+      policy.blocked ? "Nhóm này đang bị chủ bot chặn sử dụng AI." : "AI đang tạm dừng hoặc đã tắt cho nhóm này.",
+      messageId,
+      undefined,
+      threadId,
+    );
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
   const store = new Conversations(env.LLM_USAGE_DB);
-  const state = await store.state(sessionKey);
-  const conversation = { sessionKey, epoch: state?.enabled === 1 ? state.epoch : null };
+  const conversation = await store.binding(
+    {
+      platform: "telegram",
+      guildId: isDM ? undefined : scope,
+      channelId: chatId,
+      threadId,
+      isThread: Boolean(threadId),
+      isDM,
+      userId,
+      messageId,
+      replyToMessageId,
+      speakerName,
+    },
+    policy.memoryEnabled,
+    policy.sharedContextMode,
+  );
   const requestKey = await hashGatewayMessageId(`${scope}:telegram:${messageId}`);
   const budget = new RequestBudget(env.LLM_USAGE_DB);
-  const admission = await budget.admit(requestKey, scope, tier !== "user", new Date(), conversation);
+  const admission = await budget.admit(
+    requestKey,
+    scope,
+    tier !== "user",
+    new Date(),
+    conversation,
+    policy.dailyQuotaLimit,
+  );
 
   if (admission === "busy") {
-    await replyText(chatId, "Phiên này đang có 3 câu hỏi chờ/xử lý. Đợi Yuuka trả lời rồi gửi tiếp nhé.", messageId);
+    await replyText(chatId, "Phiên này đang có 3 câu hỏi chờ/xử lý. Đợi Yuuka trả lời rồi gửi tiếp nhé.", messageId, undefined, threadId);
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
   if (admission === "limited") {
     await replyText(
       chatId,
-      `Nhóm đã đạt giới hạn ${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")} request AI hôm nay (reset 00:00 giờ Việt Nam; chủ bot và người quản lí được miễn quota).`,
+      `Nhóm đã đạt giới hạn ${policy.dailyQuotaLimit.toLocaleString("vi-VN")} request AI hôm nay (reset 00:00 giờ Việt Nam; chủ bot và người quản lí được miễn quota).`,
       messageId,
+      undefined,
+      threadId,
     );
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
   if (admission === "accepted") {
-    const images = extractTelegramPhotoRefs(msg);
+    const images = policy.visionEnabled ? extractTelegramPhotoRefs(msg) : [];
     const job: LLMQueueMessage = {
       platform: "telegram",
       requestKey,
@@ -458,6 +549,10 @@ export async function handleTelegramWebhook(
       guildId: isDM ? undefined : scope,
       channelId: chatId,
       messageId,
+      ...(threadId ? { threadId } : {}),
+      ...(speakerName ? { speakerName } : {}),
+      ...(conversation?.shared ? { sharedTopic: true } : {}),
+      ...(conversation?.rootMessageId ? { rootMessageId: conversation.rootMessageId } : {}),
       ...(images.length ? { images } : {}),
     };
     try {

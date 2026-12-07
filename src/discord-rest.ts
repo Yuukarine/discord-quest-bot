@@ -275,3 +275,113 @@ export const editWebhookResponse = async (
     });
   }
 };
+
+/**
+ * Deletes up to `limit` (1..50) recent messages authored strictly by the bot itself
+ * in the specified channel/DM. Never deletes member messages.
+ */
+export async function cleanBotMessages(
+  channelId: string,
+  limit: number,
+  token: string | undefined,
+  fetcher: typeof fetch,
+): Promise<{ deleted: number; scanned: number }> {
+  if (!token || !/^\d{1,20}$/.test(channelId)) throw new Error("Invalid channel or missing bot token");
+  const capped = Math.max(1, Math.min(50, Math.trunc(limit)));
+  const meRes = await fetcher("https://discord.com/api/v10/users/@me", {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+    headers: { Authorization: `Bot ${token}` },
+  });
+  if (!meRes.ok) throw await httpFailure(meRes, "discord");
+  const me = await meRes.json() as { id?: string };
+  if (!me?.id || !/^\d{1,20}$/.test(me.id)) throw new Error("Cannot verify bot identity");
+
+  const listRes = await fetcher(`https://discord.com/api/v10/channels/${channelId}/messages?limit=100`, {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+    headers: { Authorization: `Bot ${token}` },
+  });
+  if (!listRes.ok) throw await httpFailure(listRes, "discord");
+  const msgs = await listRes.json() as Array<{ id?: string; author?: { id?: string } }>;
+  if (!Array.isArray(msgs)) return { deleted: 0, scanned: 0 };
+
+  const ownIds = msgs
+    .filter(m => m?.author?.id === me.id && typeof m.id === "string" && /^\d{1,20}$/.test(m.id))
+    .slice(0, capped)
+    .map(m => m.id!);
+
+  let deleted = 0;
+  for (const msgId of ownIds) {
+    const delRes = await fetcher(`https://discord.com/api/v10/channels/${channelId}/messages/${msgId}`, {
+      method: "DELETE",
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+      headers: { Authorization: `Bot ${token}` },
+    });
+    await delRes.body?.cancel().catch(() => undefined);
+    if (delRes.ok || delRes.status === 204) deleted += 1;
+    else if (delRes.status === 429) break;
+  }
+  return { deleted, scanned: msgs.length };
+}
+
+/** Sends a non-pinging announcement embed to a Discord guild's system or first writable text channel. */
+export async function sendGuildAnnouncement(
+  guildId: string,
+  title: string,
+  description: string,
+  token: string | undefined,
+  fetcher: typeof fetch,
+): Promise<{ sent: boolean; channelId?: string }> {
+  if (!token || !/^\d{1,20}$/.test(guildId)) return { sent: false };
+  const guildRes = await fetcher(`https://discord.com/api/v10/guilds/${guildId}`, {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+    headers: { Authorization: `Bot ${token}` },
+  });
+  if (!guildRes.ok) {
+    await guildRes.body?.cancel().catch(() => undefined);
+    return { sent: false };
+  }
+  const guild = await guildRes.json() as { system_channel_id?: string | null };
+  const candidateIds: string[] = [];
+  if (guild?.system_channel_id && /^\d{1,20}$/.test(guild.system_channel_id)) {
+    candidateIds.push(guild.system_channel_id);
+  }
+  const chRes = await fetcher(`https://discord.com/api/v10/guilds/${guildId}/channels`, {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+    headers: { Authorization: `Bot ${token}` },
+  });
+  if (chRes.ok) {
+    const chs = await chRes.json() as Array<{ id?: string; type?: number }>;
+    if (Array.isArray(chs)) {
+      for (const ch of chs) {
+        if ((ch.type === 0 || ch.type === 5) && ch.id && /^\d{1,20}$/.test(ch.id) && !candidateIds.includes(ch.id)) {
+          candidateIds.push(ch.id);
+          if (candidateIds.length >= 5) break;
+        }
+      }
+    }
+  } else {
+    await chRes.body?.cancel().catch(() => undefined);
+  }
+
+  for (const cid of candidateIds) {
+    try {
+      await sendChannelPayload(cid, {
+        embeds: [{ title: title.slice(0, 200), description: description.slice(0, 2000), color: 0x8b5cf6 }],
+      }, token, fetcher);
+      return { sent: true, channelId: cid };
+    } catch {
+      continue;
+    }
+  }
+  return { sent: false };
+}
+
