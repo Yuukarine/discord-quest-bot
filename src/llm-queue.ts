@@ -30,7 +30,13 @@ export const STREAM_SAFETY_STOP = "Mình phải dừng phần còn lại vì nh�
 export const STREAM_INTERRUPTED_STOP = "Kết nối tới AI bị gián đoạn giữa chừng. Mình dừng tại đây để tránh lặp lại nội dung; bạn có thể gửi tiếp câu hỏi nếu cần.";
 export const STREAM_LIMIT_STOP = "Câu trả lời đã đạt giới hạn độ dài cho một lượt xử lý. Bạn có thể yêu cầu tiếp tục từ phần vừa rồi nhé.";
 
-export const DEFAULT_CHUNK_PACING_MS = 350;
+export const DEFAULT_CHUNK_PACING_MS = 180;
+const LOCK_RETRY_DELAYS_SECONDS = [4, 6, 10, 15, 25, 40, 60, 90, 120] as const;
+const CLAIM_RETRY_DELAYS_SECONDS = [3, 5, 10, 15, 25, 30] as const;
+const lockRetryDelaySeconds = (attempts: number): number =>
+  LOCK_RETRY_DELAYS_SECONDS[Math.min(Math.max(0, (attempts || 1) - 1), LOCK_RETRY_DELAYS_SECONDS.length - 1)];
+const claimRetryDelaySeconds = (attempts: number): number =>
+  CLAIM_RETRY_DELAYS_SECONDS[Math.min(Math.max(0, (attempts || 1) - 1), CLAIM_RETRY_DELAYS_SECONDS.length - 1)];
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
 export interface LLMQueueMessage extends ChatContext {
@@ -108,17 +114,21 @@ function makeDeliveryFetch(
   fetcher: typeof fetch,
 ): typeof fetch {
   return async (input, init) => {
-    const currentPolicy = await getAIPolicy(env.LLM_USAGE_DB, policyContextForJob(job));
+    const needState = outcome === "answered" && binding?.epoch !== null && binding?.epoch !== undefined;
+    const [currentPolicy, state, dmRevoked] = await Promise.all([
+      getAIPolicy(env.LLM_USAGE_DB, policyContextForJob(job)),
+      needState ? conversations.state(binding!.sessionKey) : Promise.resolve(null),
+      isDMRevoked(env, job),
+    ]);
     if (outcome === "answered") {
       if (!currentPolicy.allowed) throw new Error("AI paused before delivery chunk");
-      if (binding?.epoch !== null && binding?.epoch !== undefined) {
-        const state = await conversations.state(binding.sessionKey);
-        if (!currentPolicy.memoryEnabled || state?.enabled !== 1 || state.epoch !== binding.epoch) {
+      if (needState) {
+        if (!currentPolicy.memoryEnabled || state?.enabled !== 1 || state.epoch !== binding!.epoch) {
           throw new Error("Memory changed before delivery chunk");
         }
       }
     }
-    if (await isDMRevoked(env, job)) {
+    if (dmRevoked) {
       throw new Error("DM authorization revoked");
     }
     return fetcher(input, init);
@@ -194,18 +204,23 @@ export async function handleLLMQueueMessage(
       continue;
     }
 
+    const consumerStartMs = Date.now();
     const platform = jobPlatform(job);
     const platformLimit = platform === "telegram" ? TELEGRAM_MESSAGE_LIMIT : DISCORD_MESSAGE_LIMIT;
     const policyCtx = policyContextForJob(job);
 
-    let row = await budget.get(job.requestKey);
+    const [initialRow, dmRevoked] = await Promise.all([
+      budget.get(job.requestKey),
+      isDMRevoked(env, job),
+    ]);
+    let row = initialRow;
     if (!row || row.status === "completed") {
       message.ack?.();
       continue;
     }
 
     // Revocation takes effect even for previously queued or cached DM jobs.
-    if (await isDMRevoked(env, job)) {
+    if (dmRevoked) {
       await budget.clearPendingChunks(job.requestKey);
       await budget.delivery(job.requestKey, true);
       message.ack?.();
@@ -220,7 +235,7 @@ export async function handleLLMQueueMessage(
         message.ack?.();
         console.error(JSON.stringify({ component: "ai", category: "lock_exhausted" }));
       } else {
-        message.retry?.({ delaySeconds: 120 });
+        message.retry?.({ delaySeconds: lockRetryDelaySeconds(message.attempts) });
       }
       continue;
     }
@@ -252,7 +267,7 @@ export async function handleLLMQueueMessage(
             await clearProgressReaction();
             message.ack?.();
           } else {
-            message.retry?.({ delaySeconds: 30 });
+            message.retry?.({ delaySeconds: claimRetryDelaySeconds(message.attempts) });
           }
           continue;
         }
@@ -271,7 +286,7 @@ export async function handleLLMQueueMessage(
             await clearProgressReaction();
             message.ack?.();
           } else {
-            message.retry?.({ delaySeconds: 30 });
+            message.retry?.({ delaySeconds: claimRetryDelaySeconds(message.attempts) });
           }
           continue;
         }
@@ -317,12 +332,14 @@ export async function handleLLMQueueMessage(
               ? `[${speakerLabel}]: ${effectivePrompt}`
               : effectivePrompt;
 
-            // Every actual provider fetch rechecks pause; do not dispatch a retry after pause.
+            // Every actual provider fetch rechecks pause in parallel; do not dispatch a retry after pause.
             const aiFetch: typeof fetch = async (input, init) => {
-              const current = await getAIPolicy(env.LLM_USAGE_DB, policyCtx);
+              const [current, state] = await Promise.all([
+                getAIPolicy(env.LLM_USAGE_DB, policyCtx),
+                history.length && binding ? conversations.state(binding.sessionKey) : Promise.resolve(null),
+              ]);
               if (!current.allowed) throw new Error("AI paused");
               if (history.length && binding) {
-                const state = await conversations.state(binding.sessionKey);
                 if (!current.memoryEnabled || state?.enabled !== 1 || state.epoch !== binding.epoch) {
                   throw new Error("Conversation changed");
                 }
@@ -335,6 +352,8 @@ export async function handleLLMQueueMessage(
 
             if (typeof provider.stream === "function") {
               handledStreaming = true;
+              const streamStartMs = Date.now();
+              const prepMs = streamStartMs - consumerStartMs;
               const chunker = new DiscordStreamChunker({
                 limit: platformLimit,
                 ...dependencies.streamChunkerOptions,
@@ -342,37 +361,46 @@ export async function handleLLMQueueMessage(
               const codeExtractor = policy.codeFileEnabled ? new StreamingCodeFenceExtractor({ platform, env }) : null;
               const streamAbort = new AbortController();
               const deliveryFetch = makeDeliveryFetch(env, conversations, job, binding, "answered", fetcher);
-              let nextSeq = await budget.nextChunkSeq(job.requestKey);
+              let nextSeq = row.sent_chunks === 0 && row.stream_state === "idle"
+                ? 0
+                : await budget.nextChunkSeq(job.requestKey);
               let sentCount = 0;
               let lastSendAt = 0;
               let stopReason: StreamStopReason = null;
               let streamCompleted = false;
               const getStop = (): StreamStopReason => stopReason;
               let providerError: unknown = null;
+              let lastLivePolicy: { allowed: boolean; memoryEnabled: boolean } | null = null;
+              let streamMeta: { ttftMs?: number; reasoningPresent?: boolean; attempts?: number } = {};
               const memoryParts: string[] = [];
               let memoryChars = 0;
               let memoryOverflow = false;
 
               const checkLivePolicy = async (): Promise<{ allowed: boolean; memoryEnabled: boolean } | null> => {
-                if (await isDMRevoked(env, job)) {
+                const needState = binding?.epoch !== null && binding?.epoch !== undefined;
+                const [revoked, live, state] = await Promise.all([
+                  isDMRevoked(env, job),
+                  getAIPolicy(env.LLM_USAGE_DB, policyCtx),
+                  needState ? conversations.state(binding!.sessionKey) : Promise.resolve(null),
+                ]);
+                if (revoked) {
                   stopReason = "dm_revoked";
                   streamAbort.abort();
                   return null;
                 }
-                const live = await getAIPolicy(env.LLM_USAGE_DB, policyCtx);
                 if (!live.allowed) {
                   stopReason = "paused";
                   streamAbort.abort();
                   return null;
                 }
-                if (binding?.epoch !== null && binding?.epoch !== undefined) {
-                  const state = await conversations.state(binding.sessionKey);
-                  if (!live.memoryEnabled || state?.enabled !== 1 || state.epoch !== binding.epoch) {
+                if (needState) {
+                  if (!live.memoryEnabled || state?.enabled !== 1 || state.epoch !== binding!.epoch) {
                     stopReason = "memory_changed";
                     streamAbort.abort();
                     return null;
                   }
                 }
+                lastLivePolicy = live;
                 return live;
               };
 
@@ -499,7 +527,7 @@ export async function handleLLMQueueMessage(
               };
 
               try {
-                await provider.stream(
+                const res = await provider.stream(
                   {
                     prompt: llmPrompt,
                     ...(history.length ? { history } : {}),
@@ -518,6 +546,7 @@ export async function handleLLMQueueMessage(
                     },
                   },
                 );
+                streamMeta = res ?? {};
                 if (!getStop()) streamCompleted = true;
               } catch (error) {
                 if (!getStop()) {
@@ -530,6 +559,7 @@ export async function handleLLMQueueMessage(
               }
 
               // Handle clean stream completion or limit_reached flush of buffered redacted text.
+              const streamEndMs = Date.now();
               if (!providerError && (getStop() === null || getStop() === "limit_reached")) {
                 const tailSegment = codeExtractor ? codeExtractor.flush() : { text: "", attachments: [] as CodeAttachment[] };
                 if (tailSegment.text) chunker.push(tailSegment.text);
@@ -553,9 +583,9 @@ export async function handleLLMQueueMessage(
                     await budget.clearPendingChunks(job.requestKey);
                     await budget.generated(job.requestKey, content, outcome, "idle");
                   } else {
-                    const livePolicy = persistedFinals.length > 0
+                    const livePolicy = lastLivePolicy ?? (persistedFinals.length > 0
                       ? await getAIPolicy(env.LLM_USAGE_DB, policyCtx)
-                      : null;
+                      : null);
                     const finalComponents = binding && livePolicy?.memoryEnabled && platform === "discord"
                       ? await conversations.controls(binding) : [];
                     const finalTelegramMarkup = binding && livePolicy?.memoryEnabled && platform === "telegram"
@@ -577,10 +607,13 @@ export async function handleLLMQueueMessage(
                       await budget.generated(job.requestKey, null, "answered", "stream_finished");
                       throw new Error("Delivery failed; cached safe result retained for retry");
                     }
-                    await budget.delivery(job.requestKey, true, "answered", "stream_finished");
+                    const finishOps: Array<Promise<unknown>> = [
+                      budget.delivery(job.requestKey, true, "answered", "stream_finished"),
+                      clearProgressReaction(),
+                    ];
                     if (binding && policy.memoryEnabled && !memoryOverflow && memoryParts.length) {
-                      try {
-                        await conversations.remember(
+                      finishOps.push(
+                        conversations.remember(
                           binding,
                           job.requestKey,
                           redactSecrets(job.prompt, env),
@@ -588,14 +621,27 @@ export async function handleLLMQueueMessage(
                           Date.now(),
                           policyCtx,
                           { id: job.userId, label: job.sharedTopic ? speakerLabel : undefined },
-                        );
-                      } catch {
-                        console.error(JSON.stringify({ component: "ai", category: "memory_write_unavailable" }));
-                      }
+                        ).catch(() => {
+                          console.error(JSON.stringify({ component: "ai", category: "memory_write_unavailable" }));
+                        }),
+                      );
                     }
-                    await clearProgressReaction();
+                    await Promise.all(finishOps);
                     message.ack?.();
-                    console.log(JSON.stringify({ component: "ai", category: "delivered", platform }));
+                    const doneMs = Date.now();
+                    console.log(JSON.stringify({
+                      component: "ai",
+                      category: "delivered",
+                      platform,
+                      total_ms: doneMs - consumerStartMs,
+                      prep_ms: prepMs,
+                      ttft_ms: streamMeta.ttftMs ?? null,
+                      stream_ms: streamEndMs - streamStartMs,
+                      delivery_ms: doneMs - streamEndMs,
+                      chunks: sentCount,
+                      attempts: streamMeta.attempts ?? 1,
+                      reasoning: Boolean(streamMeta.reasoningPresent),
+                    }));
                     completedInline = true;
                   }
                 } else if (getStop() === "limit_reached") {

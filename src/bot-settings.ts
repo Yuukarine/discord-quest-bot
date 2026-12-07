@@ -94,11 +94,31 @@ export async function getExtendedAIPolicy(
   const inferredPlatform = context.platform ?? (context.guildId?.startsWith("tg:") ? "telegram" : "discord");
   const platformGlobal = inferredPlatform === "telegram" ? "global_telegram" : "global_discord";
   const scope = context.isDM ? GLOBAL : context.guildId ?? "";
-  const rows = await db.prepare("SELECT * FROM bot_ai_settings WHERE scope_id IN (?, ?, ?)")
-    .bind(GLOBAL, platformGlobal, scope).all<Settings>();
-  const global = rows.results.find(x => x.scope_id === GLOBAL);
-  const platRow = rows.results.find(x => x.scope_id === platformGlobal);
-  const defaults = await getGlobalDefaults(db);
+
+  let settingsRows: Settings[];
+  let defaults: { sharedContextMode: SharedContextMode; visionEnabled: boolean; codeFileEnabled: boolean };
+  try {
+    const [sRes, dRes] = await db.batch([
+      db.prepare("SELECT * FROM bot_ai_settings WHERE scope_id IN (?, ?, ?)").bind(GLOBAL, platformGlobal, scope),
+      db.prepare("SELECT key, value FROM bot_global_policy WHERE key IN ('default_shared_context_mode','default_vision_enabled','default_code_file_enabled')"),
+    ]);
+    settingsRows = sRes.results as Settings[];
+    const map = new Map((dRes.results as Array<{ key: string; value: string }>).map(r => [r.key, r.value]));
+    defaults = {
+      sharedContextMode: normalizeSharedMode(map.get("default_shared_context_mode")),
+      visionEnabled: map.get("default_vision_enabled") !== "0",
+      codeFileEnabled: map.get("default_code_file_enabled") !== "0",
+    };
+  } catch {
+    // Graceful fallback if bot_global_policy is absent while still propagating bot_ai_settings errors (fail closed).
+    const sRes = await db.prepare("SELECT * FROM bot_ai_settings WHERE scope_id IN (?, ?, ?)")
+      .bind(GLOBAL, platformGlobal, scope).all<Settings>();
+    settingsRows = sRes.results;
+    defaults = { sharedContextMode: "off", visionEnabled: true, codeFileEnabled: true };
+  }
+
+  const global = settingsRows.find(x => x.scope_id === GLOBAL);
+  const platRow = settingsRows.find(x => x.scope_id === platformGlobal);
   if ((global && global.ai_enabled !== 1) || (platRow && platRow.ai_enabled !== 1)) {
     return {
       allowed: false,
@@ -132,7 +152,7 @@ export async function getExtendedAIPolicy(
       blocked: false,
     };
   }
-  const guild = rows.results.find(x => x.scope_id === context.guildId);
+  const guild = settingsRows.find(x => x.scope_id === context.guildId);
   const blocked = guild?.blocked === 1;
   const allowedChannels = channels(guild?.allowed_channels ?? "[]");
   const allowed = !blocked && (!guild || guild.ai_enabled === 1) && (!allowedChannels.length || (!!context.channelId && allowedChannels.includes(context.channelId)));
@@ -155,8 +175,24 @@ export async function getAIPolicy(
   db: D1Database,
   context: { guildId?: string; channelId?: string; isDM?: boolean; platform?: "discord" | "telegram" },
 ): Promise<AIPolicy> {
-  const full = await getExtendedAIPolicy(db, context);
-  return { allowed: full.allowed, memoryEnabled: full.memoryEnabled };
+  const inferredPlatform = context.platform ?? (context.guildId?.startsWith("tg:") ? "telegram" : "discord");
+  const platformGlobal = inferredPlatform === "telegram" ? "global_telegram" : "global_discord";
+  const scope = context.isDM ? GLOBAL : context.guildId ?? "";
+  const rows = await db.prepare(
+    "SELECT scope_id, ai_enabled, memory_enabled, allowed_channels, blocked FROM bot_ai_settings WHERE scope_id IN (?, ?, ?)",
+  ).bind(GLOBAL, platformGlobal, scope).all<Pick<Settings, "scope_id" | "ai_enabled" | "memory_enabled" | "allowed_channels" | "blocked">>();
+  const global = rows.results.find(x => x.scope_id === GLOBAL);
+  const platRow = rows.results.find(x => x.scope_id === platformGlobal);
+  if ((global && global.ai_enabled !== 1) || (platRow && platRow.ai_enabled !== 1)) {
+    return { allowed: false, memoryEnabled: false };
+  }
+  if (context.isDM) return { allowed: true, memoryEnabled: true };
+  if (!context.guildId) return { allowed: false, memoryEnabled: false };
+  const guild = rows.results.find(x => x.scope_id === context.guildId);
+  const blocked = guild?.blocked === 1;
+  const allowedChannels = channels(guild?.allowed_channels ?? "[]");
+  const allowed = !blocked && (!guild || guild.ai_enabled === 1) && (!allowedChannels.length || (!!context.channelId && allowedChannels.includes(context.channelId)));
+  return { allowed, memoryEnabled: allowed && guild?.memory_enabled === 1 };
 }
 
 async function settings(db: D1Database, scope: string): Promise<Settings> {

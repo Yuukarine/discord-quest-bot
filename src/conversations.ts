@@ -187,12 +187,17 @@ export class Conversations {
 
   async history(binding: ConversationBinding, now = Date.now()): Promise<ConversationTurn[]> {
     if (binding.epoch === null) return [];
-    const s = await this.state(binding.sessionKey, now);
+    const [stateRes, turnsRes] = await this.db.batch([
+      this.db.prepare("SELECT enabled, epoch, expires_at FROM ai_conversations WHERE session_key = ? AND expires_at > ?")
+        .bind(binding.sessionKey, now),
+      this.db.prepare(`SELECT prompt, answer, speaker_label FROM ai_conversation_turns
+        WHERE session_key = ? AND epoch = ? AND expires_at > ? ORDER BY created_at, rowid`)
+        .bind(binding.sessionKey, binding.epoch, now),
+    ]);
+    const s = stateRes.results[0] as Session | undefined;
     if (s?.enabled !== 1 || s.epoch !== binding.epoch) return [];
-    const rows = await this.db.prepare(`SELECT prompt, answer, speaker_label FROM ai_conversation_turns
-      WHERE session_key = ? AND epoch = ? AND expires_at > ? ORDER BY created_at, rowid`)
-      .bind(binding.sessionKey, binding.epoch, now).all<{ prompt: string; answer: string; speaker_label?: string | null }>();
-    const history = rows.results.flatMap(x => [
+    const rows = turnsRes.results as Array<{ prompt: string; answer: string; speaker_label?: string | null }>;
+    const history = rows.flatMap(x => [
       { role: "user" as const, content: x.speaker_label ? `[${x.speaker_label}]: ${x.prompt}` : x.prompt },
       { role: "assistant" as const, content: x.answer },
     ]);

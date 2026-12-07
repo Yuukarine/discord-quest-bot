@@ -117,7 +117,7 @@ describe('session backpressure, ordering and AI pause integration',()=>{
  });
  it('serializes in admission order; duplicate deliveries cannot steal live locks',async()=>{
   const s=await setup();await s.enable();await s.ask('111','first');await s.ask('112','second');
-  const later=await s.consume(1);expect(later.retry).toHaveBeenCalledWith({delaySeconds:120});expect(s.deps.provider.complete).not.toHaveBeenCalled();
+  const later=await s.consume(1);expect(later.retry).toHaveBeenCalledWith({delaySeconds:4});expect(s.deps.provider.complete).not.toHaveBeenCalled();
   const first=s.env.LLM_QUEUE.send.mock.calls[0][0];expect(await s.store.lock(s.key,first.requestKey)).toBe(true);expect(await s.store.lock(s.key,first.requestKey)).toBe(false);await s.store.unlock(s.key,first.requestKey);
   await s.consume(0);await s.consume(1);expect(s.deps.provider.complete.mock.calls[1][0].history[0].content).toBe('first');
  });

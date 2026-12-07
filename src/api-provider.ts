@@ -130,11 +130,15 @@ function linkAbortSignals(timeoutSignal: AbortSignal, externalSignal?: AbortSign
   };
 }
 
+const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high"]);
+
 /** Text & optional vision transport. Retries validate pre-stream misses only; never blindly retry after emitting deltas. */
 export class APIProvider implements LLMProvider {
   private readonly base: string;
   private readonly format: APIFormat;
   private readonly messagesMaxTokens: number;
+  private readonly firstByteTimeoutMs: number;
+  private readonly reasoningEffort?: string;
   constructor(private readonly env: ProviderConfig, private readonly fetcher: typeof fetch = fetch,
     private readonly wait: (ms: number) => Promise<void> = sleep) {
     if (!env.LLM_API_KEY || !env.LLM_MODEL) throw new Error("LLM_API_KEY and LLM_MODEL are required");
@@ -148,6 +152,10 @@ export class APIProvider implements LLMProvider {
     if (this.format === "messages" && (!Number.isSafeInteger(this.messagesMaxTokens) || this.messagesMaxTokens < 1)) {
       throw new Error("LLM_MESSAGES_MAX_TOKENS must be a positive safe integer supported by the selected model");
     }
+    const rawFb = env.LLM_FIRST_BYTE_TIMEOUT_MS ? Number(env.LLM_FIRST_BYTE_TIMEOUT_MS) : 0;
+    this.firstByteTimeoutMs = Number.isFinite(rawFb) && rawFb >= 5_000 ? Math.min(120_000, Math.trunc(rawFb)) : 0;
+    const rawEffort = env.LLM_REASONING_EFFORT?.trim().toLowerCase();
+    this.reasoningEffort = rawEffort && VALID_REASONING_EFFORTS.has(rawEffort) ? rawEffort : undefined;
   }
 
   private buildBody(request: LLMRequest): object {
@@ -192,6 +200,7 @@ export class APIProvider implements LLMProvider {
       model: this.env.LLM_MODEL,
       messages: [{ role: "system", content: system }, ...history, { role: "user" as const, content: userContent }],
       ...(request.jsonMode ? { response_format: { type: "json_object" } } : { stream: true }),
+      ...(this.reasoningEffort && !request.jsonMode ? { reasoning_effort: this.reasoningEffort } : {}),
     };
   }
 
@@ -200,7 +209,7 @@ export class APIProvider implements LLMProvider {
     const deadline = Date.now() + PROVIDER_TIMEOUT_MS;
     for (let attempt = 0; ; attempt++) {
       try {
-        const result = await this.attempt(body, request.jsonMode === true, deadline);
+        const result = await this.attempt(body, request.jsonMode === true, deadline, undefined, 0);
         return result.text!;
       } catch (error) {
         if (!(error instanceof RetryableResponseError) || attempt >= PROVIDER_ATTEMPTS - 1) throw error;
@@ -213,14 +222,24 @@ export class APIProvider implements LLMProvider {
 
   async stream(request: LLMRequest, hooks: StreamHooks): Promise<StreamResult> {
     const body = this.buildBody(request);
-    const deadline = Date.now() + PROVIDER_TIMEOUT_MS;
+    const startedAt = Date.now();
+    const deadline = startedAt + PROVIDER_TIMEOUT_MS;
     for (let attempt = 0; ; attempt++) {
-      if (hooks.signal?.aborted) return { emittedChars: 0, streamed: true };
+      if (hooks.signal?.aborted) return { emittedChars: 0, streamed: true, attempts: attempt };
+      // Early attempts use firstByteTimeoutMs (if configured) to fail over hung upstream slots fast;
+      // final attempt keeps the full remaining deadline so genuinely slow prompts never fail prematurely.
+      const fbTimeout = attempt < PROVIDER_ATTEMPTS - 1 ? this.firstByteTimeoutMs : 0;
       try {
-        const result = await this.attempt(body, request.jsonMode === true, deadline, hooks);
-        return { emittedChars: result.emittedChars, streamed: result.streamed };
+        const result = await this.attempt(body, request.jsonMode === true, deadline, hooks, fbTimeout);
+        return {
+          emittedChars: result.emittedChars,
+          streamed: result.streamed,
+          ttftMs: result.firstByteAt ? Math.max(0, result.firstByteAt - startedAt) : undefined,
+          reasoningPresent: result.reasoningPresent,
+          attempts: attempt + 1,
+        };
       } catch (error) {
-        if (hooks.signal?.aborted) return { emittedChars: 0, streamed: true };
+        if (hooks.signal?.aborted) return { emittedChars: 0, streamed: true, attempts: attempt + 1 };
         if (!(error instanceof RetryableResponseError) || attempt >= PROVIDER_ATTEMPTS - 1) throw error;
         const delay = Math.max(RETRY_DELAYS_MS[attempt], error.retryAfterMs);
         if (Date.now() + delay >= deadline) throw error;
@@ -234,18 +253,36 @@ export class APIProvider implements LLMProvider {
     jsonMode: boolean,
     deadline: number,
     hooks?: StreamHooks,
-  ): Promise<{ text?: string; emittedChars: number; streamed: boolean }> {
+    firstByteTimeoutMs = 0,
+  ): Promise<{ text?: string; emittedChars: number; streamed: boolean; firstByteAt?: number; reasoningPresent?: boolean }> {
     let response: Response;
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new RetryableResponseError("LLM request timed out");
     const timeoutSignal = AbortSignal.timeout(remaining);
-    const { signal, cleanup } = linkAbortSignals(timeoutSignal, hooks?.signal);
+    const fbController = firstByteTimeoutMs > 0 && firstByteTimeoutMs < remaining ? new AbortController() : null;
+    let fbTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearFirstByteTimer = () => {
+      if (fbTimer !== undefined) {
+        clearTimeout(fbTimer);
+        fbTimer = undefined;
+      }
+    };
+    if (fbController) {
+      fbTimer = setTimeout(() => {
+        fbController.abort(new DOMException("LLM first-byte timeout", "TimeoutError"));
+      }, firstByteTimeoutMs);
+    }
+
+    const baseLink = linkAbortSignals(timeoutSignal, hooks?.signal);
+    const combinedLink = fbController
+      ? linkAbortSignals(fbController.signal, baseLink.signal)
+      : { signal: baseLink.signal, cleanup: () => undefined };
     try {
       try {
         response = await this.fetcher(`${this.base}/${this.format}`, {
           method: "POST",
           redirect: "error",
-          signal,
+          signal: combinedLink.signal,
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${this.env.LLM_API_KEY}`,
@@ -255,10 +292,12 @@ export class APIProvider implements LLMProvider {
         });
       } catch (error) {
         if (hooks?.signal?.aborted) return { emittedChars: 0, streamed: true };
-        const timedOut = timeoutSignal.aborted || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"));
+        const timedOut = fbController?.signal.aborted || timeoutSignal.aborted
+          || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"));
         throw new RetryableResponseError(timedOut ? "LLM request timed out" : "LLM network failure");
       }
       if (!response.ok) {
+        clearFirstByteTimer();
         // Retain only status and optional numeric code, never upstream messages/bodies.
         const failure = await httpFailure(response, "llm");
         if (response.status === 408 || response.status === 429 || response.status >= 500) {
@@ -275,26 +314,41 @@ export class APIProvider implements LLMProvider {
           : mediaType === "text/event-stream" ? "sse" : mediaType === "text/html" ? "html" : mediaType === "text/plain" ? "text" : "other",
       };
       const reader = response.body?.getReader();
-      if (!reader) throw Object.assign(new RetryableResponseError("Empty LLM response"), { providerDiagnostics: diagnostic });
+      if (!reader) {
+        clearFirstByteTimer();
+        throw Object.assign(new RetryableResponseError("Empty LLM response"), { providerDiagnostics: diagnostic });
+      }
       if (mediaType === "text/event-stream") {
         if (this.format !== "chat/completions") {
+          clearFirstByteTimer();
           await reader.cancel().catch(() => undefined);
           reader.releaseLock();
           throw Object.assign(new Error("Unexpected LLM streaming response"), { providerDiagnostics: diagnostic });
         }
-        return await this.readChatCompletionStream(reader, timeoutSignal, diagnostic, jsonMode, hooks);
+        return await this.readChatCompletionStream(
+          reader,
+          timeoutSignal,
+          diagnostic,
+          jsonMode,
+          hooks,
+          clearFirstByteTimer,
+          fbController?.signal,
+        );
       }
 
       // Non-streaming JSON response: bound complete body to 256 KiB before parsing.
-      const decoder = new TextDecoder(); let raw = "", size = 0;
+      const decoder = new TextDecoder(); let raw = "", size = 0; let firstByteAt: number | undefined;
       try {
         while (true) {
           let chunk: ReadableStreamReadResult<Uint8Array>;
           try { chunk = await reader.read(); } catch {
             if (hooks?.signal?.aborted) return { emittedChars: 0, streamed: false };
-            throw new RetryableResponseError(timeoutSignal.aborted ? "LLM request timed out" : "LLM response stream interrupted");
+            throw new RetryableResponseError(
+              (fbController?.signal.aborted || timeoutSignal.aborted) ? "LLM request timed out" : "LLM response stream interrupted",
+            );
           }
           const { value, done } = chunk; if (done) break;
+          if (firstByteAt === undefined) { firstByteAt = Date.now(); clearFirstByteTimer(); }
           size += value.byteLength;
           if (size > MAX_RESPONSE_BYTES) { await reader.cancel().catch(() => undefined); throw new Error("LLM response too large"); }
           raw += decoder.decode(value, { stream: true });
@@ -344,15 +398,17 @@ export class APIProvider implements LLMProvider {
         const trimmed = text.trim();
         if (hooks?.onDelta) {
           await hooks.onDelta(trimmed);
-          return { emittedChars: trimmed.length, streamed: false };
+          return { emittedChars: trimmed.length, streamed: false, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
         }
-        return { text: trimmed, emittedChars: trimmed.length, streamed: false };
+        return { text: trimmed, emittedChars: trimmed.length, streamed: false, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
       } catch (error) {
         if (error instanceof RetryableResponseError) Object.assign(error, { providerDiagnostics: diagnostic });
         throw error;
       }
     } finally {
-      cleanup();
+      clearFirstByteTimer();
+      combinedLink.cleanup();
+      baseLink.cleanup();
     }
   }
 
@@ -367,7 +423,9 @@ export class APIProvider implements LLMProvider {
     diagnostic: Record<string, string | number | boolean>,
     jsonMode: boolean,
     hooks?: StreamHooks,
-  ): Promise<{ text?: string; emittedChars: number; streamed: boolean }> {
+    onFirstByte?: () => void,
+    firstByteSignal?: AbortSignal,
+  ): Promise<{ text?: string; emittedChars: number; streamed: boolean; firstByteAt?: number; reasoningPresent?: boolean }> {
     const decoder = new TextDecoder();
     diagnostic.sse_framing = true;
     diagnostic.response_bytes = 0;
@@ -375,6 +433,7 @@ export class APIProvider implements LLMProvider {
     let answer = "";
     let emittedChars = 0, hasNonWhitespace = false, tailWindow = "";
     let size = 0, doneMarker = false, refused = false, finishReason: unknown;
+    let firstByteAt: number | undefined;
     const incremental = Boolean(hooks?.onDelta);
     const streamError = (message: string): Error => Object.assign(new Error(message), { providerDiagnostics: diagnostic });
 
@@ -450,7 +509,10 @@ export class APIProvider implements LLMProvider {
       while (!doneMarker && !hooks?.signal?.aborted) {
         let chunk: ReadableStreamReadResult<Uint8Array>;
         try { chunk = await reader.read(); } catch {
-          if (hooks?.signal?.aborted) return { emittedChars, streamed: true };
+          if (hooks?.signal?.aborted) return { emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
+          if (firstByteSignal?.aborted && emittedChars === 0 && size === 0) {
+            throw Object.assign(new RetryableResponseError("LLM request timed out"), { providerDiagnostics: diagnostic });
+          }
           throw streamError(timeoutSignal.aborted ? "LLM request timed out" : "LLM response stream interrupted");
         }
         if (chunk.done) {
@@ -460,6 +522,10 @@ export class APIProvider implements LLMProvider {
           if (lineBuffer) await processLine(lineBuffer);
           await dispatch();
           break;
+        }
+        if (firstByteAt === undefined && chunk.value.byteLength > 0) {
+          firstByteAt = Date.now();
+          onFirstByte?.();
         }
         size += chunk.value.byteLength;
         diagnostic.response_bytes = size;
@@ -479,12 +545,13 @@ export class APIProvider implements LLMProvider {
         }
       }
     } finally {
+      onFirstByte?.();
       await reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
 
     if (hooks?.signal?.aborted) {
-      return { emittedChars, streamed: true };
+      return { emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
     }
 
     diagnostic.response_bytes = size;
@@ -503,7 +570,7 @@ export class APIProvider implements LLMProvider {
       try { JSON.parse(answer); } catch { throw streamError("Malformed LLM JSON content"); }
     }
     return incremental
-      ? { emittedChars, streamed: true }
-      : { text: answer.trim(), emittedChars, streamed: true };
+      ? { emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) }
+      : { text: answer.trim(), emittedChars, streamed: true, firstByteAt, reasoningPresent: Boolean(diagnostic.reasoning_present) };
   }
 }

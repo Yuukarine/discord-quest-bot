@@ -22,6 +22,7 @@ max_concurrency = 10
 [vars]
 LLM_BASE_URL = "https://api.vilao.ai/v1"
 LLM_API_FORMAT = "chat/completions"
+LLM_FIRST_BYTE_TIMEOUT_MS = "18000"
 
 [env.staging]
 name = "discord-vietapi-worker-staging"
@@ -45,6 +46,7 @@ max_concurrency = 10
 [env.staging.vars]
 LLM_BASE_URL = "https://api.vilao.ai/v1"
 LLM_API_FORMAT = "chat/completions"
+LLM_FIRST_BYTE_TIMEOUT_MS = "18000"
 
 [env.staging.triggers]
 crons = ["0 * * * *"]

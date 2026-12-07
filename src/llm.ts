@@ -22,6 +22,9 @@ export interface StreamHooks {
 export interface StreamResult {
   emittedChars: number;
   streamed: boolean;
+  ttftMs?: number;
+  reasoningPresent?: boolean;
+  attempts?: number;
 }
 
 export interface LLMProvider {
@@ -37,4 +40,8 @@ export interface ProviderConfig {
   LLM_API_FORMAT?: string;
   /** Required technical output ceiling for the messages API, not a token-saving budget. */
   LLM_MESSAGES_MAX_TOKENS?: string;
+  /** Optional pre-first-byte timeout (ms) on early streaming attempts to fail over stalled upstream slots fast. */
+  LLM_FIRST_BYTE_TIMEOUT_MS?: string;
+  /** Optional OpenAI-compatible reasoning_effort ('none' | 'minimal' | 'low' | 'medium' | 'high'). */
+  LLM_REASONING_EFFORT?: string;
 }

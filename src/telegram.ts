@@ -497,24 +497,30 @@ export async function handleTelegramWebhook(
   const scope = isDM ? `tg:dm:${userId}` : `tg:${chatId}`;
 
   // Best-effort capture of friendly Telegram group titles & manager display names for the Mini App directory.
-  if (!isDM && typeof msg.chat.title === "string" && msg.chat.title.trim()) {
-    await upsertDirectoryLabel(env.LLM_USAGE_DB, {
-      entityId: scope,
-      platform: "telegram",
-      kind: "scope",
-      displayName: msg.chat.title,
-      preserveNote: true,
-    });
-  }
-  if (tier === "manager" && speakerName) {
-    await upsertDirectoryLabel(env.LLM_USAGE_DB, {
-      entityId: tgManagerKey(userId),
-      platform: "telegram",
-      kind: "manager",
-      displayName: speakerName,
-      preserveNote: true,
-    });
-  }
+  const chatTitle = typeof msg.chat.title === "string" ? msg.chat.title.trim() : "";
+  const captureDirectoryLabels = async () => {
+    const writes: Array<Promise<void>> = [];
+    if (!isDM && chatTitle) {
+      writes.push(upsertDirectoryLabel(env.LLM_USAGE_DB, {
+        entityId: scope,
+        platform: "telegram",
+        kind: "scope",
+        displayName: chatTitle,
+        preserveNote: true,
+      }));
+    }
+    if (tier === "manager" && speakerName) {
+      writes.push(upsertDirectoryLabel(env.LLM_USAGE_DB, {
+        entityId: tgManagerKey(userId),
+        platform: "telegram",
+        kind: "manager",
+        displayName: speakerName,
+        preserveNote: true,
+      }));
+    }
+    if (writes.length) await Promise.allSettled(writes);
+  };
+  if (command) await captureDirectoryLabels();
 
   if (command === "ping") {
     await replyText(chatId, "Pong!", messageId, undefined, threadId);
@@ -765,6 +771,7 @@ export async function handleTelegramWebhook(
           fetcher,
         ),
         setTelegramReaction(chatId, messageId, TELEGRAM_PROGRESS_REACTION, env.TELEGRAM_BOT_TOKEN, fetcher),
+        ...(!command ? [captureDirectoryLabels()] : []),
       ]);
     } catch {
       await budget.abandon(requestKey);

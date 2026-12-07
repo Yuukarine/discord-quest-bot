@@ -610,4 +610,40 @@ describe("Incremental SSE streaming pipeline (mocked provider & Discord)", () =>
   it("ensures lease duration covers generation window plus delivery margin", () => {
     expect(AI_JOB_LEASE_MS).toBe(870_000);
   });
+
+  it("fails over stalled upstream stream before first byte when LLM_FIRST_BYTE_TIMEOUT_MS is set and succeeds on retry", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const fetcher = vi.fn((_url, init) => {
+        calls += 1;
+        if (calls === 1) {
+          // Simulates a hung upstream slot that never sends HTTP headers
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+          });
+        }
+        return Promise.resolve(sseResponse([deltaFrame("Nhanh gọn nè!", "stop")]));
+      });
+      const provider = new APIProvider(
+        {
+          LLM_API_KEY: "fixture-key",
+          LLM_MODEL: "fixture-model",
+          LLM_FIRST_BYTE_TIMEOUT_MS: "5000",
+        },
+        fetcher,
+        async () => undefined,
+      );
+      const chunks = [];
+      const pending = provider.stream({ prompt: "hello" }, { onDelta: d => { chunks.push(d); } });
+      await vi.advanceTimersByTimeAsync(5_100);
+      const result = await pending;
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(chunks.join("")).toBe("Nhanh gọn nè!");
+      expect(result.attempts).toBe(2);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
 });
