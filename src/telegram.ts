@@ -253,6 +253,90 @@ async function telegramManagerPanelText(db: D1Database, userId: string): Promise
   return `Yuuka · Manager Panel (Telegram DM)\nPreset: ${info.profile.preset}\nQuyền hiệu lực: ${info.effective.size}/${MANAGER_CAPABILITIES.length}\nPhạm vi nhóm: ${scopes}\nLưu ý: chỉ chủ bot mới được cấp/thu hồi Manager hoặc mở lại AI toàn cục.`;
 }
 
+export const TELEGRAM_COMMANDS = [
+  { command: "start", description: "Bắt đầu & hướng dẫn dùng Yuuka AI" },
+  { command: "help", description: "Xem danh sách lệnh & cách dùng" },
+  { command: "ask", description: "Hỏi Yuuka AI (dùng trong nhóm)" },
+  { command: "memory", description: "Bật/tắt/xem memory 24h (on/off/status)" },
+  { command: "forget", description: "Xóa memory & bắt đầu cuộc trò chuyện mới" },
+  { command: "quota", description: "Xem quota AI hôm nay của nhóm" },
+  { command: "profile", description: "Xem cấp quyền bot của bạn" },
+  { command: "status", description: "Trạng thái bot (Chủ bot / Quản lí)" },
+  { command: "panel", description: "Control Panel trong DM (Chủ bot / Quản lí)" },
+  { command: "ping", description: "Kiểm tra bot phản hồi" },
+] as const;
+
+export async function handleTelegramSetup(
+  requestUrl: string,
+  env: Env,
+  fetcher: typeof fetch = fetch,
+): Promise<Response> {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_WEBHOOK_SECRET) {
+    return new Response(JSON.stringify({ ok: false, error: "Telegram secrets not configured" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  const token = env.TELEGRAM_BOT_TOKEN;
+  const webhookUrl = `${new URL(requestUrl).origin}/telegram/webhook`;
+  const tgJson = async (method: string, payload: Record<string, unknown>) => {
+    const res = await fetcher(`${TELEGRAM_API_BASE}/bot${token}/${method}`, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const parsed = await res.json() as { ok?: boolean; result?: Record<string, unknown>; description?: string };
+    if (!res.ok || !parsed.ok) throw new Error(`${method}:${parsed.description ?? res.status}`);
+    return parsed.result ?? {};
+  };
+  try {
+    await tgJson("setMyDescription", {
+      description: "Yuuka AI · Trợ lý hỏi đáp thông minh, đọc hình ảnh, tự tách code dài thành file đính kèm và hỗ trợ ngữ cảnh Reply/Forum Topic. DM chỉ dành cho Chủ bot & Người quản lí được cấp quyền.",
+    });
+    await tgJson("setMyShortDescription", {
+      short_description: "Trợ lý Yuuka AI · Hỏi đáp, đọc ảnh, gửi file code, ngữ cảnh thông minh.",
+    });
+    const groupCommands = TELEGRAM_COMMANDS.filter(c => c.command !== "panel");
+    await tgJson("setMyCommands", { commands: TELEGRAM_COMMANDS });
+    await tgJson("setMyCommands", { commands: groupCommands, scope: { type: "all_group_chats" } });
+    await tgJson("setMyCommands", { commands: TELEGRAM_COMMANDS, scope: { type: "all_private_chats" } });
+    await tgJson("setWebhook", {
+      url: webhookUrl,
+      secret_token: env.TELEGRAM_WEBHOOK_SECRET,
+      allowed_updates: ["message", "callback_query"],
+      drop_pending_updates: true,
+    });
+    const [me, info] = await Promise.all([
+      tgJson("getMe", {}),
+      tgJson("getWebhookInfo", {}),
+    ]);
+    return new Response(JSON.stringify({
+      ok: true,
+      bot: {
+        id: me.id,
+        username: me.username,
+        first_name: me.first_name,
+        can_join_groups: me.can_join_groups,
+        can_read_all_group_messages: me.can_read_all_group_messages,
+      },
+      webhook: {
+        url: info.url,
+        pending_update_count: info.pending_update_count,
+        allowed_updates: info.allowed_updates,
+        last_error_message: info.last_error_message ?? null,
+      },
+      commands_registered: TELEGRAM_COMMANDS.length,
+    }), { headers: { "Content-Type": "application/json" } });
+  } catch (error) {
+    return new Response(JSON.stringify({
+      ok: false,
+      error: error instanceof Error ? error.message.slice(0, 120) : "Telegram setup failed",
+    }), { status: 502, headers: { "Content-Type": "application/json" } });
+  }
+}
+
 export async function handleTelegramWebhook(
   request: Request,
   env: Env,
@@ -366,6 +450,30 @@ export async function handleTelegramWebhook(
 
   if (command === "ping") {
     await replyText(chatId, "Pong!", messageId, undefined, threadId);
+    return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+  }
+
+  if (command === "start" || command === "help") {
+    const botTag = env.TELEGRAM_BOT_USERNAME ? `@${env.TELEGRAM_BOT_USERNAME.replace(/^@/, "")}` : "@bot";
+    const lines = [
+      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · đọc ảnh · gửi file code).",
+      "",
+      isDM
+        ? "• Trong DM này, bạn nhắn trực tiếp câu hỏi hoặc gửi ảnh kèm câu hỏi."
+        : `• Trong nhóm: dùng /ask <câu hỏi>, tag ${botTag}, hoặc reply trực tiếp tin nhắn của mình.`,
+      "• /memory on | off | status — Bật/tắt memory 24 giờ (opt-in).",
+      "• /forget — Xóa memory và bắt đầu hội thoại mới.",
+      "• /quota — Xem hạn mức AI hôm nay của nhóm (reset 00:00 giờ Việt Nam).",
+      "• /profile — Xem cấp quyền bot của bạn.",
+      "• /ping — Kiểm tra phản hồi nhanh.",
+    ];
+    if (tier !== "user") {
+      lines.push("• /status — Trạng thái cấu hình bot (Chủ bot / Quản lí).");
+      if (isDM) {
+        lines.push("• /panel — Mở Control Panel (Owner có /grant <id>, /revoke <id>).");
+      }
+    }
+    await replyText(chatId, lines.join("\n"), messageId, undefined, threadId);
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
@@ -557,6 +665,16 @@ export async function handleTelegramWebhook(
     };
     try {
       await env.LLM_QUEUE.send(job);
+      await telegramCall(
+        env.TELEGRAM_BOT_TOKEN,
+        "sendChatAction",
+        JSON.stringify({
+          chat_id: chatId,
+          action: "typing",
+          ...(threadId && /^\d{1,20}$/.test(threadId) ? { message_thread_id: Number(threadId) } : {}),
+        }),
+        fetcher,
+      ).catch(() => undefined);
     } catch {
       await budget.abandon(requestKey);
       return new Response("Queue unavailable", { status: 503 });

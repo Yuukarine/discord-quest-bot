@@ -10,7 +10,7 @@ import { adminPanelView, handlePanelInteraction, panelView } from "./control-pan
 import { userTier, type UserTier } from "./permissions";
 import { handleModerationInteraction } from "./discord-admin";
 import { handleAutoModInteraction, openAutoModKeywords } from "./automod";
-import { handleTelegramWebhook } from "./telegram";
+import { handleTelegramSetup, handleTelegramWebhook } from "./telegram";
 import { sanitizeDiscordImageRefs } from "./vision";
 
 export type { Env } from "./llm-queue";
@@ -94,6 +94,18 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
         body: tgBody,
       });
       return handleTelegramWebhook(boundedRequest, env, dependencies.fetch ?? fetch, configurationReady(env));
+    }
+    if (path === "/telegram/setup") {
+      let setupBody: string;
+      try { setupBody = await boundedBody(request, 2_048); } catch { return new Response("Payload Too Large", { status: 413 }); }
+      const ok = await verifyGatewayRequest(
+        env.GATEWAY_SHARED_SECRET,
+        request.headers.get(GATEWAY_TIMESTAMP_HEADER),
+        request.headers.get(GATEWAY_SIGNATURE_HEADER),
+        setupBody,
+      );
+      if (!ok) return new Response("Unauthorized", { status: 401 });
+      return handleTelegramSetup(request.url, env, dependencies.fetch ?? fetch);
     }
     if (path === "/gateway/bootstrap") {
       let bootBody: string;

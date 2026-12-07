@@ -178,4 +178,49 @@ describe("parallel Telegram bot adapter", () => {
     expect(docCall.body instanceof FormData).toBe(true);
     expect(await docCall.body.get("document").text()).toContain("print(27)");
   });
+
+  it("handles /start and /help deterministically and registers bot profile/commands/webhook via HMAC /telegram/setup", async () => {
+    const gwSecret = "TEST-gateway-hmac-tg-setup-98765432101234";
+    const env = makeEnv({ GATEWAY_SHARED_SECRET: gwSecret });
+    const calls = [];
+    const fetcher = vi.fn(async (url, init) => {
+      const s = String(url);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      calls.push({ url: s, body });
+      if (s.endsWith("/getMe")) return Response.json({ ok: true, result: { id: 9048640968, username: "yuukarine_ai_bot", first_name: "Yuuka AI", can_join_groups: true, can_read_all_group_messages: false } });
+      if (s.endsWith("/getWebhookInfo")) return Response.json({ ok: true, result: { url: "https://worker.test/telegram/webhook", pending_update_count: 0, allowed_updates: ["message", "callback_query"] } });
+      return Response.json({ ok: true, result: { message_id: 55 } });
+    });
+    const handler = createHandler({ fetch: fetcher });
+
+    // /start in Owner DM responds immediately without calling LLM_QUEUE
+    await handler(tgPost({
+      update_id: 20,
+      message: { message_id: 40, from: { id: 1001, is_bot: false }, chat: { id: 1001, type: "private" }, text: "/start" },
+    }), env, ctx);
+    expect(env.LLM_QUEUE.send).not.toHaveBeenCalled();
+    expect(calls.at(-1).body.text).toContain("Yuuka AI");
+    expect(calls.at(-1).body.text).toContain("/panel");
+
+    // Unsigned /telegram/setup is rejected (401)
+    const unauth = await handler(new Request("https://worker.test/telegram/setup", { method: "POST", body: "{}" }), env, ctx);
+    expect(unauth.status).toBe(401);
+
+    // Signed /telegram/setup configures description, commands, and webhook
+    const { signGatewayRequest } = await import("../src/gateway-auth");
+    const setupBody = JSON.stringify({ kind: "telegram_setup" });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = await signGatewayRequest(gwSecret, ts, setupBody);
+    const setupRes = await handler(new Request("https://worker.test/telegram/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Gateway-Timestamp": ts, "X-Gateway-Signature": sig },
+      body: setupBody,
+    }), env, ctx);
+    expect(setupRes.status).toBe(200);
+    const setupJson = await setupRes.json();
+    expect(setupJson.ok).toBe(true);
+    expect(setupJson.bot.username).toBe("yuukarine_ai_bot");
+    expect(setupJson.commands_registered).toBe(10);
+    expect(calls.some(c => c.url.endsWith("/setWebhook") && c.body.secret_token === SECRET)).toBe(true);
+  });
 });
