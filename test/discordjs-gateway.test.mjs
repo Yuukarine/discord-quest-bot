@@ -204,4 +204,24 @@ describe("official discord.js Gateway runtime", () => {
     expect(client.destroy).toHaveBeenCalledOnce();
     expect(log.mock.calls.flat().join(" ")).toContain("discord_login_timeout");
   });
+  it("delegates /gateway/bot REST bootstrap to Worker /gateway/bootstrap to avoid Render Oregon shared-IP 429s", async () => {
+    const client = new FakeClient();
+    const directGet = vi.fn(async () => ({ url: "wss://direct.example", shards: 1 }));
+    client.rest = Object.assign(new EventEmitter(), { get: directGet });
+    const bootstrap = vi.fn(async () => ({
+      url: "wss://gateway.discord.gg",
+      shards: 1,
+      session_start_limit: { total: 1000, remaining: 999, reset_after: 0, max_concurrency: 1 },
+    }));
+    const { runtime } = boot({ createClient: () => client, bootstrap });
+    await runtime.ready;
+    const info = await client.rest.get("/gateway/bot");
+    expect(info.url).toBe("wss://gateway.discord.gg");
+    expect(bootstrap).toHaveBeenCalledOnce();
+    expect(directGet).not.toHaveBeenCalled();
+    // Other routes still pass through to direct Discord REST
+    await client.rest.get("/users/@me");
+    expect(directGet).toHaveBeenCalledWith("/users/@me", undefined);
+    await runtime.shutdown();
+  });
 });

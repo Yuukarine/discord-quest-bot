@@ -149,6 +149,31 @@ export const deliverToWorker = async ({ body, workerUrl, sharedSecret, fetcher =
   throw new Error("retryable_failure");
 };
 
+export const fetchGatewayBootstrap = async ({ workerUrl, sharedSecret, fetcher = fetch }) => {
+  const body = JSON.stringify({ kind: "gateway_bootstrap" });
+  const timestamp = String(Math.floor(Date.now() / 1_000));
+  const response = await fetcher(new URL("/gateway/bootstrap", workerUrl), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Gateway-Timestamp": timestamp,
+      "X-Gateway-Signature": signGatewayRequest(sharedSecret, timestamp, body),
+    },
+    body,
+    redirect: "error",
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!response.ok) {
+    await response?.body?.cancel?.().catch?.(() => undefined);
+    throw new Error(`bootstrap_http_${response.status}`);
+  }
+  const data = await response.json();
+  if (!data || typeof data.url !== "string" || !data.url.startsWith("wss://")) {
+    throw new Error("bootstrap_invalid_payload");
+  }
+  return data;
+};
+
 export const gatewayClientOptions = () => ({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages],
   partials: [Partials.Channel],
@@ -164,6 +189,7 @@ export const DEFAULT_LOGIN_TIMEOUT_MS = 0;
 export const startGateway = (env = process.env, {
   createClient = (options) => new Client(options),
   deliver = deliverToWorker,
+  bootstrap = fetchGatewayBootstrap,
   typing = sendTyping,
   processSignals = process,
   loginTimeoutMs,
@@ -326,6 +352,21 @@ export const startGateway = (env = process.env, {
   if (typeof client.rest?.on === "function") {
     for (const [event, handler] of restHandlers) client.rest.on(event, handler);
   }
+  const originalRestGet = typeof client.rest?.get === "function" ? client.rest.get.bind(client.rest) : null;
+  if (originalRestGet) {
+    client.rest.get = async (route, options) => {
+      if (route === "/gateway/bot") {
+        try {
+          const data = await bootstrap({ workerUrl, sharedSecret });
+          log("gateway_bootstrap", { source: "worker" });
+          return data;
+        } catch {
+          log("gateway_bootstrap_fallback", { source: "discord_direct" });
+        }
+      }
+      return originalRestGet(route, options);
+    };
+  }
   const signalShutdown = () => { void shutdown(); };
   const shutdown = () => {
     if (shutdownPromise) return shutdownPromise;
@@ -338,6 +379,9 @@ export const startGateway = (env = process.env, {
     for (const [event, handler] of handlers) client.off(event, handler);
     if (typeof client.rest?.off === "function") {
       for (const [event, handler] of restHandlers) client.rest.off(event, handler);
+    }
+    if (originalRestGet && client.rest) {
+      client.rest.get = originalRestGet;
     }
     for (const timer of typingTimers) clearInterval(timer);
     typingTimers.clear();

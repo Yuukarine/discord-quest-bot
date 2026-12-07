@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { deliverToWorker, loadDevVars, sendTyping, startGateway } from "../gateway/discord-gateway.mjs";
+import { deliverToWorker, fetchGatewayBootstrap, loadDevVars, sendTyping, startGateway } from "../gateway/discord-gateway.mjs";
+import { createHandler } from "../src/index";
 
 const env = {
   DISCORD_BOT_TOKEN: "PRIVATE-token",
@@ -49,4 +50,39 @@ describe("Gateway Node runtime", () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  it("authenticates /gateway/bootstrap via HMAC and returns sanitized Discord gateway metadata", async () => {
+    const discordFetch = vi.fn(async (url) => {
+      expect(String(url)).toBe("https://discord.com/api/v10/gateway/bot");
+      return Response.json({
+        url: "wss://gateway.discord.gg",
+        shards: 1,
+        session_start_limit: { total: 1000, remaining: 998, reset_after: 14400000, max_concurrency: 1 },
+        extra_secret: "must-not-leak",
+      });
+    });
+    const handler = createHandler({ fetch: discordFetch });
+    const workerEnv = {
+      GATEWAY_SHARED_SECRET: env.GATEWAY_SHARED_SECRET,
+      DISCORD_BOT_TOKEN: env.DISCORD_BOT_TOKEN,
+    };
+
+    const unauth = await handler(new Request("https://staging.example.workers.dev/gateway/bootstrap", {
+      method: "POST",
+      body: JSON.stringify({ kind: "gateway_bootstrap" }),
+    }), workerEnv, { waitUntil() {} });
+    expect(unauth.status).toBe(401);
+
+    const data = await fetchGatewayBootstrap({
+      workerUrl: env.STAGING_WORKER_URL,
+      sharedSecret: env.GATEWAY_SHARED_SECRET,
+      fetcher: (url, init) => handler(new Request(url, init), workerEnv, { waitUntil() {} }),
+    });
+    expect(data).toEqual({
+      url: "wss://gateway.discord.gg",
+      shards: 1,
+      session_start_limit: { total: 1000, remaining: 998, reset_after: 14400000, max_concurrency: 1 },
+    });
+    expect(JSON.stringify(data)).not.toContain("must-not-leak");
+    expect(JSON.stringify(data)).not.toContain(env.DISCORD_BOT_TOKEN);
+  });
 });

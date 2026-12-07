@@ -95,6 +95,56 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
       });
       return handleTelegramWebhook(boundedRequest, env, dependencies.fetch ?? fetch, configurationReady(env));
     }
+    if (path === "/gateway/bootstrap") {
+      let bootBody: string;
+      try { bootBody = await boundedBody(request, 2_048); } catch { return new Response("Payload Too Large", { status: 413 }); }
+      const ok = await verifyGatewayRequest(
+        env.GATEWAY_SHARED_SECRET,
+        request.headers.get(GATEWAY_TIMESTAMP_HEADER),
+        request.headers.get(GATEWAY_SIGNATURE_HEADER),
+        bootBody,
+      );
+      if (!ok) return new Response("Unauthorized", { status: 401 });
+      if (!env.DISCORD_BOT_TOKEN) return new Response("Not ready", { status: 503 });
+      try {
+        const res = await (dependencies.fetch ?? fetch)("https://discord.com/api/v10/gateway/bot", {
+          method: "GET",
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
+          headers: { Authorization: `Bot ${env.DISCORD_BOT_TOKEN}` },
+        });
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          return new Response("Upstream unavailable", { status: res.status === 429 ? 429 : 502 });
+        }
+        const info = await res.json() as {
+          url?: unknown;
+          shards?: unknown;
+          session_start_limit?: {
+            total?: unknown;
+            remaining?: unknown;
+            reset_after?: unknown;
+            max_concurrency?: unknown;
+          };
+        };
+        if (typeof info?.url !== "string" || !/^wss:\/\/[a-z0-9.-]+(?:\/[^\s]*)?$/i.test(info.url)) {
+          return new Response("Invalid upstream gateway metadata", { status: 502 });
+        }
+        const limit = info.session_start_limit;
+        return json({
+          url: info.url,
+          shards: typeof info.shards === "number" && Number.isInteger(info.shards) && info.shards >= 1 ? info.shards : 1,
+          session_start_limit: {
+            total: typeof limit?.total === "number" ? limit.total : 1000,
+            remaining: typeof limit?.remaining === "number" ? limit.remaining : 1000,
+            reset_after: typeof limit?.reset_after === "number" ? limit.reset_after : 0,
+            max_concurrency: typeof limit?.max_concurrency === "number" && limit.max_concurrency >= 1 ? limit.max_concurrency : 1,
+          },
+        });
+      } catch {
+        return new Response("Upstream unavailable", { status: 502 });
+      }
+    }
     if (path !== "/" && path !== "/gateway/messages") return new Response("Not Found", { status: 404 });
     let body: string;
     try { body = await boundedBody(request); } catch { return new Response("Payload Too Large", { status: 413 }); }
