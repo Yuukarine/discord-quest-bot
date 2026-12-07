@@ -1,5 +1,6 @@
 import { getManagerProfile, hasCapability, isOwner, scopeAllowed } from "./permissions";
 import { DAILY_REQUEST_LIMIT, vietnamDate } from "./request-budget";
+import { V2_ACCENT, v2ActionRow, v2Button, v2Container, v2InteractionResponse, v2Separator, v2Text } from "./discord-v2";
 import type { Env } from "./llm-queue";
 
 const id = (x: unknown): x is string => typeof x === "string" && /^\d{1,20}$/.test(x);
@@ -18,10 +19,12 @@ export async function handleDashboardInteraction(data: { type: number; guild_id?
     return reply("Dashboard chỉ dành cho owner (DM/server) và người quản lí được chủ bot cấp quyền xem dashboard tại server này.");
   }
   let page = 0;
+  let useV2 = false;
   if (data.type === 3) {
-    const m = data.data?.custom_id?.match(/^dashboard:(?:open|(\d{1,20}):(\d{1,5}))$/);
-    if (!m || (m[1] && m[1] !== actor)) return reply("Nút dashboard không hợp lệ hoặc không dành cho bạn.");
-    page = m[2] ? Number(m[2]) : 0;
+    const m = data.data?.custom_id?.match(/^dashboard:(?:open|(v2:)?(\d{1,20}):(\d{1,5}))$/);
+    if (!m || (m[2] && m[2] !== actor)) return reply("Nút dashboard không hợp lệ hoặc không dành cho bạn.");
+    useV2 = Boolean(m[1]);
+    page = m[3] ? Number(m[3]) : 0;
   }
   const cutoff = Date.now() - 48 * 60 * 60_000;
   try {
@@ -62,6 +65,26 @@ export async function handleDashboardInteraction(data: { type: number; guild_id?
         const limitLabel = (limitByScope.get(scope) ?? DAILY_REQUEST_LIMIT).toLocaleString("vi-VN");
         lines.push(`Server ${scope} · quota hôm nay ${used}/${limitLabel}\n48h: ${stats?.total ?? 0} nhận; ${stats?.pending ?? 0} chờ/xử lý; ${stats?.completed ?? 0} đóng; ${stats?.failed ?? 0} lỗi AI/memory (gồm guard cũ); ${stats?.blocked ?? 0} từ chối/chặn; ${stats?.paused ?? 0} dừng. Trung bình hoàn tất: ${stats?.latency == null ? "chưa có" : `${stats.latency}ms`}.`);
       }
+    }
+    if (useV2) {
+      const inner: Array<Record<string, unknown>> = [
+        v2Text(`## 📊 Yuuka · Dashboard Discord${isDM ? ` (Trang ${page + 1})` : ""}\n*Thống kê hoạt động 48 giờ — không hiển thị nội dung chat hay khóa bí mật.*`),
+        v2Separator(true, 1),
+      ];
+      if (!lines.length) {
+        inner.push(v2Text("Chưa có server Discord nào hoạt động trong 48 giờ qua."));
+      } else {
+        for (let i = 0; i < lines.length; i += 1) {
+          if (i > 0) inner.push(v2Separator(false, 1));
+          inner.push(v2Text(lines[i]));
+        }
+      }
+      const nav: Array<Record<string, unknown>> = [];
+      if (isDM && page > 0) nav.push(v2Button("⬅️ Trang trước", `dashboard:v2:${actor}:${page - 1}`, 2));
+      if (isDM && hasNext && page < 99999) nav.push(v2Button("Trang sau ➡️", `dashboard:v2:${actor}:${page + 1}`, 2));
+      nav.push(v2Button("📄 Dạng gọn", `dashboard:${actor}:${page}`, 2));
+      inner.push(v2Separator(true, 1), v2ActionRow(...nav));
+      return v2InteractionResponse([v2Container(inner, V2_ACCENT.indigo)], { type: 7 });
     }
     const buttons = [];
     if (isDM && page > 0) buttons.push({ type: 2, style: 2, label: "Trước", custom_id: `dashboard:${actor}:${page - 1}` });

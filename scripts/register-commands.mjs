@@ -23,6 +23,19 @@ export function commandDefinitions(scope) {
     { name: 'ask', description: 'Hỏi trợ lý AI', options: [
       { name: 'prompt', description: 'Câu hỏi', type: 3, required: true, max_length: 4000 },
     ] },
+    { name: 'summary', description: 'Tóm tắt ngắn gọn cuộc trò chuyện hiện tại trong trí nhớ', options: [
+      { name: 'focus', description: 'Trọng tâm muốn nhấn mạnh (tuỳ chọn)', type: 3, required: false, max_length: 300 },
+    ] },
+    { name: 'kb', description: 'Xem hoặc quản lý kho kiến thức/FAQ riêng của server', options: [
+      { name: 'list', description: 'Xem danh sách mục kiến thức hiện có của server', type: 1 },
+      { name: 'add', description: 'Thêm mục kiến thức/FAQ cho Yuuka tự tra cứu (Admin)', type: 1, options: [
+        { name: 'title', description: 'Tiêu đề ngắn gọn (tối đa 80 ký tự)', type: 3, required: true, max_length: 80 },
+        { name: 'content', description: 'Nội dung chi tiết (tối đa 1000 ký tự)', type: 3, required: true, max_length: 1000 },
+      ] },
+      { name: 'delete', description: 'Xóa một mục kiến thức theo ID (Admin)', type: 1, options: [
+        { name: 'id', description: 'ID mục kiến thức cần xóa', type: 4, required: true, min_value: 1, max_value: 999999999 },
+      ] },
+    ] },
     { name: 'automod', description: 'Quản lí AutoMod; thay đổi luôn cần xác nhận', options: [
       { name: 'action', description: 'Xem trạng thái, chuẩn bị bật hoặc tắt rule của bot', type: 3, required: true, choices: [
         { name: 'Xem trạng thái', value: 'status' }, { name: 'Bật / cập nhật (xem trước)', value: 'setup' },
@@ -54,9 +67,17 @@ export function commandDefinitions(scope) {
         { name: 'message', description: 'ID tin nhắn cần xoá', type: 3, required: true, min_length: 1, max_length: 20 },
       ] },
     ] },
-  ].map(command => scope === 'global' ? { ...command,
-    contexts: ['panel', 'admin-panel', 'ai-control'].includes(command.name) ? [1] : ['automod', 'moderate', 'settings'].includes(command.name) ? [0] : [0, 1],
-    integration_types: [0] } : command)
+  ].map(command => {
+    if (scope !== 'global') return command;
+    const isDmAdmin = ['panel', 'admin-panel', 'ai-control'].includes(command.name);
+    const isGuildOnly = ['automod', 'moderate', 'settings', 'kb'].includes(command.name);
+    const isUserInstallable = ['ask', 'summary', 'ping', 'profile'].includes(command.name);
+    return {
+      ...command,
+      contexts: isDmAdmin ? [1] : isGuildOnly ? [0] : isUserInstallable ? [0, 1, 2] : [0, 1],
+      integration_types: isUserInstallable ? [0, 1] : [0],
+    };
+  })
     .filter(command => scope !== 'guild' || !['panel', 'admin-panel', 'ai-control'].includes(command.name));
 }
 

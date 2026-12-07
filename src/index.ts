@@ -14,6 +14,10 @@ import { handleTelegramSetup, handleTelegramWebhook } from "./telegram";
 import { handleTelegramWebAppApi } from "./telegram-webapp-api";
 import { renderTelegramWebAppResponse } from "./telegram-webapp-ui";
 import { sanitizeDiscordImageRefs } from "./vision";
+import { sanitizeDiscordAudioRef } from "./voice";
+import { deleteKnowledgeEntry, listKnowledgeEntries, upsertKnowledgeEntry } from "./knowledge-base";
+import { V2_ACCENT, v2Container, v2InteractionResponse, v2Separator, v2Text } from "./discord-v2";
+import { hasCapability } from "./permissions";
 
 export type { Env } from "./llm-queue";
 const SECURITY_HEADERS = {
@@ -94,6 +98,7 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
           env.LLM_USAGE_DB.prepare("SELECT nonce FROM bot_panel_actions LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT id FROM bot_panel_audit LIMIT 1"),
           env.LLM_USAGE_DB.prepare("SELECT entity_id FROM bot_directory_labels LIMIT 1"),
+          env.LLM_USAGE_DB.prepare("SELECT id FROM bot_knowledge_base LIMIT 1"),
         ]);
         return json({ status: "ready" });
       } catch { return json({ status: "not_ready" }, 503); }
@@ -221,11 +226,12 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
     if (!gateway && [3, 5].includes(data.type) && !conversationInteraction) return handlePanelInteraction(data, env, fetcher);
     if (!gateway && data.type !== 2 && !conversationInteraction) return json({ error: "Unsupported interaction" }, 400);
     const guildId = gateway ? data.guildId : data.guild_id;
+    const isUserInstalledContext = !gateway && data.context === 2;
     const isDM = guildId === undefined || guildId === null;
     if (!isDM && !snowflake(guildId)) return new Response("Invalid guild", { status: 400 });
     const name = gateway || conversationInteraction ? "ask" : data.data?.name;
-    if (!gateway && ((isDM && data.member) || (!isDM && data.user))) return new Response("Invalid interaction context", { status: 400 });
-    const userId = gateway ? data.userId : isDM ? data.user?.id : data.member?.user?.id;
+    if (!gateway && !isUserInstalledContext && ((isDM && data.member) || (!isDM && data.user))) return new Response("Invalid interaction context", { status: 400 });
+    const userId = gateway ? data.userId : (isDM || isUserInstalledContext) ? (data.user?.id ?? data.member?.user?.id) : data.member?.user?.id;
     if (!snowflake(userId)) return new Response("Invalid member", { status: 400 });
     if (!gateway && (name === "panel" || name === "admin-panel")) return handlePanelInteraction(data, env, fetcher);
     if (!isDM && name === "ping") return reply("Pong!");
@@ -242,8 +248,63 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
         continuationPrompt = result.prompt;
       } catch { return reply("Chưa xử lý được memory. Không tự bỏ qua lỗi database; nhờ chủ bot kiểm tra migration 0009."); }
     }
-    if (!["ask", "profile", "quota", "status"].includes(name)) return reply("Lệnh này đã ngừng triển khai. Hiện có /ping, /ask, /profile, /quota, /status, /panel, /admin-panel, /settings, /memory, /forget, /dashboard, /ai-control, /automod và /moderate; Delta Force đang chờ API.");
-    if (name !== "ask") {
+    if (!gateway && name === "kb") {
+      if (isDM || !guildId) {
+        return v2InteractionResponse([v2Container([v2Text("📚 Kho kiến thức/FAQ hoạt động theo từng server Discord. Hãy chạy `/kb` trong server.")], V2_ACCENT.amber)]);
+      }
+      const subOpt = Array.isArray(data.data?.options) ? data.data.options[0] as { name?: string; options?: Array<{ name?: string; value?: unknown }> } | undefined : undefined;
+      const subName = subOpt?.name ?? "list";
+      const subArgs = new Map((subOpt?.options ?? []).map(o => [o.name, o.value]));
+      try {
+        if (subName === "list") {
+          const entries = await listKnowledgeEntries(env.LLM_USAGE_DB, guildId);
+          const bodyText = entries.length
+            ? entries.map(e => `**#${e.id} · ${e.title}**\n${e.content.slice(0, 140)}${e.content.length > 140 ? "..." : ""}`).join("\n\n")
+            : "Server chưa có mục kiến thức nào. Quản trị viên có thể dùng `/kb add` để nạp FAQ riêng cho Yuuka tra cứu.";
+          return v2InteractionResponse([
+            v2Container([
+              v2Text(`## 📚 Kho kiến thức Server (${entries.length}/30)`),
+              v2Separator(true, 1),
+              v2Text(bodyText),
+            ], V2_ACCENT.cyan),
+          ]);
+        }
+        const canEditKb = tier === "owner" || await hasCapability(env, env.LLM_USAGE_DB, userId, "manage_ai_features", guildId);
+        if (!canEditKb) {
+          return v2InteractionResponse([v2Container([v2Text("⛔ Chỉ Chủ bot hoặc Quản trị viên được cấp quyền tính năng AI tại server này mới được chỉnh kho kiến thức.")], V2_ACCENT.red)]);
+        }
+        if (subName === "add") {
+          const res = await upsertKnowledgeEntry(env.LLM_USAGE_DB, {
+            scopeId: guildId,
+            platform: "discord",
+            title: subArgs.get("title"),
+            content: subArgs.get("content"),
+            createdBy: userId,
+          });
+          return v2InteractionResponse([
+            v2Container([
+              v2Text(res.ok
+                ? `## ✅ Đã lưu kiến thức #${res.entryId}\n**${res.title}**\nYuuka sẽ tự động tra cứu mục này khi thành viên trong server hỏi câu liên quan.`
+                : `## ⚠️ Không thể lưu\n${res.error}`),
+            ], res.ok ? V2_ACCENT.green : V2_ACCENT.amber),
+          ]);
+        }
+        if (subName === "delete") {
+          const entryId = Number(subArgs.get("id"));
+          const ok = await deleteKnowledgeEntry(env.LLM_USAGE_DB, guildId, entryId);
+          return v2InteractionResponse([
+            v2Container([
+              v2Text(ok ? `🗑️ Đã xóa mục kiến thức **#${entryId}** khỏi server.` : "Không tìm thấy mục kiến thức cần xóa trong server này."),
+            ], ok ? V2_ACCENT.green : V2_ACCENT.amber),
+          ]);
+        }
+        return v2InteractionResponse([v2Container([v2Text("Chọn thao tác hợp lệ: `/kb list`, `/kb add`, hoặc `/kb delete`.")], V2_ACCENT.amber)]);
+      } catch {
+        return reply("Chưa truy cập được kho kiến thức. Nhờ chủ bot kiểm tra migration 0014.");
+      }
+    }
+    if (!["ask", "summary", "profile", "quota", "status"].includes(name)) return reply("Lệnh này đã ngừng triển khai. Hiện có /ping, /ask, /summary, /kb, /profile, /quota, /status, /panel, /admin-panel, /settings, /memory, /forget, /dashboard, /ai-control, /automod và /moderate; Delta Force đang chờ API.");
+    if (name !== "ask" && name !== "summary") {
       if (name === "status" && tier === "user") return reply("/status chỉ dành cho chủ bot và người quản lí bot.");
       const label = { owner: "Chủ bot", manager: "Người quản lí", user: "Người dùng" }[tier];
       try {
@@ -259,8 +320,12 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
         return reply(`${label}. ${quota} ${tier === "user" ? "Request của bạn tính vào quota server." : "Bạn được miễn quota, không trừ lượt server."}${name === "status" ? ` AI: ${configurationReady(env) ? "đủ cấu hình" : "chưa đủ cấu hình"}; Delta Force: dormant.` : ""}`);
       } catch { return reply("Chưa đọc được quota server. Thử lại sau nhé."); }
     }
+    const isSummaryCmd = !gateway && name === "summary";
     const options = Array.isArray(data.data?.options) ? data.data.options : [];
-    const prompt = continuationPrompt ?? (gateway ? data.prompt : options.find((x: { name?: string }) => x?.name === "prompt")?.value);
+    const focusOpt = isSummaryCmd ? options.find((x: { name?: string }) => x?.name === "focus")?.value : undefined;
+    const prompt = isSummaryCmd
+      ? `Hãy tóm tắt ngắn gọn cuộc trò chuyện hiện tại trong trí nhớ theo gạch đầu dòng: (1) Chủ đề chính, (2) Các điểm đã thống nhất/kết luận, (3) Việc cần làm hoặc câu hỏi còn mở.${typeof focusOpt === "string" && focusOpt.trim() ? ` Trọng tâm thêm: ${focusOpt.trim().slice(0, 300)}` : ""}`
+      : (continuationPrompt ?? (gateway ? data.prompt : options.find((x: { name?: string }) => x?.name === "prompt")?.value));
     if (gateway && isDM && /^\/?panel$/i.test(String(prompt).trim())) {
       if (tier !== "owner") return new Response("Owner only", { status: 403 });
       if (!snowflake(data.channelId) || !snowflake(data.messageId)) return new Response("Invalid request", { status: 400 });
@@ -294,7 +359,7 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
       catch { return new Response("Retry later", { status: 503 }); }
     }
     const replyToMessageId = gateway && snowflake(data.replyToMessageId) ? data.replyToMessageId : undefined;
-    const isThread = gateway ? data.isThread === true : false;
+    const isThread = gateway ? data.isThread === true : [10, 11, 12].includes(data.channel?.type);
     const rawSpeaker = gateway
       ? (typeof data.speakerName === "string" ? data.speakerName : undefined)
       : (data.member?.nick || data.member?.user?.global_name || data.member?.user?.username || data.user?.global_name || data.user?.username);
@@ -303,6 +368,7 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
       : undefined;
 
     const rawImages = gateway ? sanitizeDiscordImageRefs(data.images) : [];
+    const audio = gateway ? sanitizeDiscordAudioRef(data.audio) : undefined;
     const scope = isDM ? `dm:${userId}` : guildId;
     const requestKey = await hashGatewayMessageId(`${scope}:${gateway ? "gateway" : "interaction"}:${id}`);
     const budget = new RequestBudget(env.LLM_USAGE_DB);
@@ -316,7 +382,8 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
         await createChannelMessage(channelId, content, env.DISCORD_BOT_TOKEN, fetcher, id);
         return new Response(null, { status: 202 });
       }
-      const conversation = await new Conversations(env.LLM_USAGE_DB).binding(
+      const convStore = new Conversations(env.LLM_USAGE_DB);
+      const conversation = await convStore.binding(
         {
           platform: "discord",
           guildId,
@@ -331,6 +398,16 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
         policy.memoryEnabled,
         policy.sharedContextMode,
       );
+      if (isSummaryCmd) {
+        const existingTurns = conversation && policy.memoryEnabled ? await convStore.history(conversation) : [];
+        if (!existingTurns.length) {
+          return v2InteractionResponse([
+            v2Container([
+              v2Text("## 📝 Chưa có nội dung để tóm tắt\nChưa có lịch sử hội thoại nào trong trí nhớ của kênh/thread này. Hãy bật `/memory on` (hoặc bật chế độ nhiều người chat trong `/settings`) rồi trao đổi trước nhé."),
+            ], V2_ACCENT.amber),
+          ]);
+        }
+      }
       const admission = await budget.admit(requestKey, scope, tier !== "user", new Date(), conversation, policy.dailyQuotaLimit);
       if (admission === "busy") {
         const content = "Phiên này đang có 3 câu hỏi chờ/xử lý. Đợi Yuuka trả lời rồi gửi tiếp nhé; câu hỏi này chưa nhận và không tính quota.";
@@ -361,6 +438,7 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
           ...(conversation?.shared ? { sharedTopic: true } : {}),
           ...(conversation?.rootMessageId ? { rootMessageId: conversation.rootMessageId } : {}),
           ...(images.length ? { images } : {}),
+          ...(audio ? { audio } : {}),
         };
         try {
           await env.LLM_QUEUE!.send(job);

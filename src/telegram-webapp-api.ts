@@ -32,6 +32,7 @@ import { DAILY_REQUEST_LIMIT, vietnamDate } from "./request-budget";
 import { sendTelegramChunk, telegramOwnerIds } from "./telegram";
 import { telegramApiJson } from "./telegram-panel";
 import { verifyTelegramInitData } from "./telegram-webapp-auth";
+import { deleteKnowledgeEntry, listKnowledgeEntries, upsertKnowledgeEntry } from "./knowledge-base";
 
 const TG_CAP_SET = new Set<string>(TELEGRAM_CAPABILITIES);
 const TG_GROUP_SCOPE_RE = /^tg:-\d{1,20}$/;
@@ -1034,6 +1035,57 @@ export async function handleTelegramWebAppApi(
       }
 
       return apiJson({ ok: false, error: "Thao tác không hợp lệ." }, 400);
+    }
+
+    // --- 10. Per-Group Knowledge Base (FAQ/RAG) ---
+    if (path === "/telegram/app/api/kb/list") {
+      const scopeId = String(body.scopeId ?? "").trim();
+      if (!TG_GROUP_SCOPE_RE.test(scopeId)) {
+        return apiJson({ ok: false, error: "ID nhóm Telegram không hợp lệ." }, 400);
+      }
+      if (!owner && (!managerInfo || !scopeAllowed(managerInfo.profile.allowedScopes, scopeId))) {
+        return apiJson({ ok: false, error: "Bạn không có quyền xem nhóm này." }, 403);
+      }
+      const entries = await listKnowledgeEntries(db, scopeId);
+      return apiJson({ ok: true, entries });
+    }
+
+    if (path === "/telegram/app/api/kb/upsert") {
+      const scopeId = String(body.scopeId ?? "").trim();
+      if (!TG_GROUP_SCOPE_RE.test(scopeId)) {
+        return apiJson({ ok: false, error: "ID nhóm Telegram không hợp lệ." }, 400);
+      }
+      const allowed = owner || Boolean(managerInfo && managerInfo.effective.has("manage_ai_features") && scopeAllowed(managerInfo.profile.allowedScopes, scopeId));
+      if (!allowed) {
+        return apiJson({ ok: false, error: "Bạn chưa được cấp quyền chỉnh kho kiến thức của nhóm này." }, 403);
+      }
+      const res = await upsertKnowledgeEntry(db, {
+        id: typeof body.id === "number" ? body.id : undefined,
+        scopeId,
+        platform: "telegram",
+        title: body.title,
+        content: body.content,
+        createdBy: actorKey,
+      });
+      if (!res.ok) return apiJson({ ok: false, error: res.error }, 400);
+      await recordAudit(db, actorKey, "kb_upsert", scopeId, `#${res.entryId}: ${res.title}`);
+      return apiJson({ ok: true, entryId: res.entryId, message: `Đã lưu mục kiến thức "${res.title}".` });
+    }
+
+    if (path === "/telegram/app/api/kb/delete") {
+      const scopeId = String(body.scopeId ?? "").trim();
+      const entryId = Number(body.id);
+      if (!TG_GROUP_SCOPE_RE.test(scopeId) || !Number.isInteger(entryId) || entryId <= 0) {
+        return apiJson({ ok: false, error: "Thông tin mục kiến thức không hợp lệ." }, 400);
+      }
+      const allowed = owner || Boolean(managerInfo && managerInfo.effective.has("manage_ai_features") && scopeAllowed(managerInfo.profile.allowedScopes, scopeId));
+      if (!allowed) {
+        return apiJson({ ok: false, error: "Bạn chưa được cấp quyền xóa kiến thức của nhóm này." }, 403);
+      }
+      const deleted = await deleteKnowledgeEntry(db, scopeId, entryId);
+      if (!deleted) return apiJson({ ok: false, error: "Không tìm thấy mục kiến thức cần xóa." }, 404);
+      await recordAudit(db, actorKey, "kb_delete", scopeId, `#${entryId}`);
+      return apiJson({ ok: true, message: `Đã xóa mục kiến thức #${entryId}.` });
     }
 
     return apiJson({ ok: false, error: "Không tìm thấy đường dẫn API." }, 404);

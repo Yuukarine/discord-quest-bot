@@ -224,6 +224,8 @@ const HTML = `<!DOCTYPE html>
     </div>
     <div style="display:flex;align-items:center;gap:6px;">
       <span class="badge" id="hdr-role">...</span>
+      <button class="btn secondary sm hidden" id="btn-homescreen" title="Ghim ra màn hình chính">📲</button>
+      <button class="btn secondary sm hidden" id="btn-fullscreen" title="Toàn màn hình">⛶</button>
       <button class="btn secondary sm" id="btn-refresh" title="Tải lại">🔄</button>
     </div>
   </header>
@@ -246,6 +248,32 @@ const HTML = `<!DOCTYPE html>
   if (tg) {
     tg.ready();
     tg.expand();
+    const fsBtn = document.getElementById("btn-fullscreen");
+    if (fsBtn && typeof tg.requestFullscreen === "function") {
+      fsBtn.classList.remove("hidden");
+      fsBtn.onclick = () => {
+        try {
+          if (tg.isFullscreen && typeof tg.exitFullscreen === "function") tg.exitFullscreen();
+          else tg.requestFullscreen();
+        } catch {}
+      };
+    }
+    const hsBtn = document.getElementById("btn-homescreen");
+    if (hsBtn && typeof tg.addToHomeScreen === "function") {
+      const showHs = () => {
+        hsBtn.classList.remove("hidden");
+        hsBtn.onclick = () => { try { tg.addToHomeScreen(); } catch {} };
+      };
+      if (typeof tg.checkHomeScreenStatus === "function") {
+        try {
+          tg.checkHomeScreenStatus(status => {
+            if (status === "missed" || status === "unknown") showHs();
+          });
+        } catch { showHs(); }
+      } else {
+        showHs();
+      }
+    }
   }
 
   let STATE = null;
@@ -997,6 +1025,7 @@ const HTML = `<!DOCTYPE html>
       '<button class="btn full" id="ge-save">💾 Lưu cài đặt nhóm</button>' +
       '<div class="section-label">Thao tác nhanh cho nhóm này</div>' +
       '<div class="btn-row">' +
+        '<button class="btn secondary sm" id="ge-kb">📚 Kho kiến thức / FAQ</button>' +
         (group.canAnnounce ? '<button class="btn secondary sm" id="ge-announce">📢 Gửi thông báo riêng nhóm này</button>' : "") +
         (group.canClean ? '<button class="btn secondary sm" id="ge-clean">🧹 Dọn 10 tin gần nhất của bot</button>' : "") +
         (group.canBlock ? ('<button class="btn ' + (group.blocked ? "ok" : "danger") + ' sm" id="ge-block">' + (group.blocked ? "🔓 Bỏ chặn nhóm" : "⛔ Chặn nhóm") + '</button>') : "") +
@@ -1027,6 +1056,8 @@ const HTML = `<!DOCTYPE html>
         const ok = await runAction("/telegram/app/api/groups/update", payload);
         if (ok) close();
       };
+      const kbBtn = document.getElementById("ge-kb");
+      if (kbBtn) kbBtn.onclick = () => openGroupKbSheet(group);
       const annBtn = document.getElementById("ge-announce");
       if (annBtn) annBtn.onclick = () => {
         BC_MODE = "selected";
@@ -1049,6 +1080,71 @@ const HTML = `<!DOCTYPE html>
         const ok = await runAction("/telegram/app/api/groups/block", { scopeId: group.scopeId, blocked: nextBlock });
         if (ok) close();
       };
+    });
+  }
+
+  async function openGroupKbSheet(group) {
+    const loadEntries = async () => {
+      const res = await apiFetch("/telegram/app/api/kb/list", { method: "POST", body: { scopeId: group.scopeId } });
+      return res.entries || [];
+    };
+    const renderKb = (entries) => {
+      const listHtml = entries.length ? entries.map(e => (
+        '<div class="card" style="margin-bottom:8px;">' +
+          '<div class="item-top">' +
+            '<div class="item-name">#' + e.id + ' · ' + esc(e.title) + '</div>' +
+            (group.canFeatures ? '<button class="btn danger sm kb-del-btn" data-kbid="' + e.id + '">Xóa</button>' : '') +
+          '</div>' +
+          '<div class="muted" style="margin-top:6px;white-space:pre-wrap;">' + esc(e.content) + '</div>' +
+        '</div>'
+      )).join("") : '<div class="empty">Chưa có mục kiến thức/FAQ nào cho nhóm này.<br/>Khi thêm vào đây, Yuuka sẽ tự động tra cứu để trả lời thành viên.</div>';
+
+      const formHtml = group.canFeatures ? (
+        '<div class="section-label">Thêm kiến thức mới (tối đa 30 mục)</div>' +
+        '<div class="field"><label>Tiêu đề ngắn</label><input class="input" id="kb-title" maxlength="80" placeholder="Ví dụ: Nội quy nhóm / Lịch hỗ trợ" /></div>' +
+        '<div class="field"><label>Nội dung chi tiết</label><textarea class="textarea" id="kb-content" maxlength="1000" placeholder="Nhập thông tin để Yuuka tự tra cứu khi thành viên hỏi..."></textarea></div>' +
+        '<button class="btn full" id="kb-add-btn">➕ Lưu vào kho kiến thức</button>'
+      ) : '<div class="muted">Bạn chỉ có quyền xem kho kiến thức của nhóm này.</div>';
+
+      return '<div class="muted" style="margin-bottom:10px;">Nhóm: <b>' + esc(groupDisplayName(group)) + '</b> (' + entries.length + '/30 mục)</div>' + listHtml + formHtml;
+    };
+
+    openSheet("📚 Kho kiến thức · " + groupDisplayName(group), '<div id="kb-wrap"><div class="empty">Đang tải...</div></div>', async () => {
+      const refreshKb = async () => {
+        const wrap = document.getElementById("kb-wrap");
+        if (!wrap) return;
+        try {
+          const entries = await loadEntries();
+          wrap.innerHTML = renderKb(entries);
+          wrap.querySelectorAll(".kb-del-btn").forEach(btn => {
+            btn.onclick = async () => {
+              const id = Number(btn.getAttribute("data-kbid"));
+              if (!await askConfirm("Xóa mục kiến thức #" + id + "?")) return;
+              try {
+                const res = await apiFetch("/telegram/app/api/kb/delete", { method: "POST", body: { scopeId: group.scopeId, id } });
+                haptic("ok");
+                showToast(res.message || "Đã xóa.", "ok");
+                await refreshKb();
+              } catch (err) { haptic("err"); showToast(err.message, "err"); }
+            };
+          });
+          const addBtn = document.getElementById("kb-add-btn");
+          if (addBtn) addBtn.onclick = async () => {
+            const title = document.getElementById("kb-title").value.trim();
+            const content = document.getElementById("kb-content").value.trim();
+            if (!title || !content) { showToast("Nhập đủ tiêu đề và nội dung.", "err"); return; }
+            try {
+              const res = await apiFetch("/telegram/app/api/kb/upsert", { method: "POST", body: { scopeId: group.scopeId, title, content } });
+              haptic("ok");
+              showToast(res.message || "Đã lưu.", "ok");
+              await refreshKb();
+            } catch (err) { haptic("err"); showToast(err.message, "err"); }
+          };
+        } catch (err) {
+          wrap.innerHTML = '<div class="empty">' + esc(err.message) + '</div>';
+        }
+      };
+      await refreshKb();
     });
   }
 

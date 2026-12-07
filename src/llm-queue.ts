@@ -20,8 +20,10 @@ import {
   type StreamChunkerOptions,
 } from "./stream-chunker";
 import { userTier, type PermissionConfig } from "./permissions";
-import { sendTelegramChunk, setTelegramReaction, telegramUserTier, type TelegramConfig } from "./telegram";
+import { sendTelegramChunk, sendTelegramDraft, setTelegramReaction, telegramUserTier, type TelegramConfig } from "./telegram";
 import { fetchValidatedImages, type ImageAttachmentRef } from "./vision";
+import { transcribeValidatedAudio, type AudioAttachmentRef, type WorkersAIBinding } from "./voice";
+import { formatKnowledgeContext, searchKnowledgeBase } from "./knowledge-base";
 
 export const AI_UNAVAILABLE = "API AI chưa trả về câu trả lời hợp lệ sau các lần thử. Bạn thử lại sau nhé.";
 export const AI_PAUSED = "AI đang tạm dừng hoặc kênh này không được phép dùng AI. Không gọi AI thêm; nhờ chủ bot/người quản lí kiểm tra /settings hoặc /ai-control.";
@@ -31,6 +33,8 @@ export const STREAM_INTERRUPTED_STOP = "Kết nối tới AI bị gián đoạn 
 export const STREAM_LIMIT_STOP = "Câu trả lời đã đạt giới hạn độ dài cho một lượt xử lý. Bạn có thể yêu cầu tiếp tục từ phần vừa rồi nhé.";
 
 export const DEFAULT_CHUNK_PACING_MS = 180;
+const TELEGRAM_DRAFT_THROTTLE_MS = 450;
+const TELEGRAM_DRAFT_MIN_CHARS = 16;
 const LOCK_RETRY_DELAYS_SECONDS = [4, 6, 10, 15, 25, 40, 60, 90, 120] as const;
 const CLAIM_RETRY_DELAYS_SECONDS = [3, 5, 10, 15, 25, 30] as const;
 const lockRetryDelaySeconds = (attempts: number): number =>
@@ -52,6 +56,7 @@ export interface LLMQueueMessage extends ChatContext {
   applicationId?: string;
   interactionToken?: string;
   images?: ImageAttachmentRef[];
+  audio?: AudioAttachmentRef;
 }
 
 export interface Env extends ProviderConfig, PermissionConfig, TelegramConfig {
@@ -62,6 +67,7 @@ export interface Env extends ProviderConfig, PermissionConfig, TelegramConfig {
   SAFETY_API_KEY?: string;
   LLM_USAGE_DB: D1Database;
   LLM_QUEUE?: Queue<LLMQueueMessage>;
+  AI?: WorkersAIBinding;
 }
 
 export interface ConsumerDependencies {
@@ -305,13 +311,32 @@ export async function handleLLMQueueMessage(
             outcome = "paused";
           } else {
             phase = "memory";
-            history = binding && policy.memoryEnabled ? await conversations.history(binding) : [];
+            const [loadedHistory, kbMatches] = await Promise.all([
+              binding && policy.memoryEnabled ? conversations.history(binding) : Promise.resolve([]),
+              job.guildId ? searchKnowledgeBase(env.LLM_USAGE_DB, job.guildId, job.prompt).catch(() => []) : Promise.resolve([]),
+            ]);
+            history = loadedHistory;
 
             let resolvedImages: LLMImagePart[] = [];
             let effectivePrompt = job.prompt;
+            if (job.audio) {
+              try {
+                const transcript = await transcribeValidatedAudio(job.audio, {
+                  ai: env.AI,
+                  fetcher,
+                  telegramBotToken: env.TELEGRAM_BOT_TOKEN,
+                });
+                effectivePrompt = effectivePrompt === "Nghe và trả lời tin nhắn thoại này giúp mình."
+                  ? `[Tin nhắn thoại đã chép lời]: ${transcript}`
+                  : `${effectivePrompt}\n[Tin nhắn thoại đã chép lời]: ${transcript}`;
+              } catch {
+                console.error(JSON.stringify({ component: "ai", category: "voice_transcription_unavailable" }));
+                effectivePrompt = `${effectivePrompt}\n[Hệ thống: chưa chép lời được tin nhắn thoại đính kèm.]`;
+              }
+            }
             if (job.images?.length) {
               if (!policy.visionEnabled) {
-                effectivePrompt = `${job.prompt}\n[Hệ thống: tính năng đọc hình ảnh đang tắt tại nhóm/server này.]`;
+                effectivePrompt = `${effectivePrompt}\n[Hệ thống: tính năng đọc hình ảnh đang tắt tại nhóm/server này.]`;
               } else {
                 try {
                   const fetched = await fetchValidatedImages(job.images, {
@@ -320,17 +345,19 @@ export async function handleLLMQueueMessage(
                   });
                   resolvedImages = fetched.map(img => ({ dataUrl: img.dataUrl, mimeType: img.mimeType }));
                   if (!resolvedImages.length) {
-                    effectivePrompt = `${job.prompt}\n[Hệ thống: không đọc được hình ảnh đính kèm do vượt giới hạn dung lượng/định dạng.]`;
+                    effectivePrompt = `${effectivePrompt}\n[Hệ thống: không đọc được hình ảnh đính kèm do vượt giới hạn dung lượng/định dạng.]`;
                   }
                 } catch {
                   console.error(JSON.stringify({ component: "ai", category: "image_fetch_unavailable" }));
-                  effectivePrompt = `${job.prompt}\n[Hệ thống: không tải được hình ảnh đính kèm để phân tích.]`;
+                  effectivePrompt = `${effectivePrompt}\n[Hệ thống: không tải được hình ảnh đính kèm để phân tích.]`;
                 }
               }
             }
-            const llmPrompt = job.sharedTopic && speakerLabel
+            const kbBlock = formatKnowledgeContext(kbMatches);
+            const userMessage = job.sharedTopic && speakerLabel
               ? `[${speakerLabel}]: ${effectivePrompt}`
               : effectivePrompt;
+            const llmPrompt = kbBlock ? `${kbBlock}\n${userMessage}` : userMessage;
 
             // Every actual provider fetch rechecks pause in parallel; do not dispatch a retry after pause.
             const aiFetch: typeof fetch = async (input, init) => {
@@ -526,6 +553,27 @@ export async function handleLLMQueueMessage(
                 }
               };
 
+              const tgDraftId = platform === "telegram"
+                ? ((parseInt(job.requestKey.slice(0, 8), 16) & 0x7fffffff) || 1)
+                : 0;
+              let tgDraftBuf = "";
+              let tgDraftLastAt = 0;
+              let tgDraftFailed = false;
+
+              const maybeSendTelegramDraft = async (deltaText: string): Promise<void> => {
+                if (platform !== "telegram" || tgDraftFailed || !job.channelId || sentCount > 0 || getStop()) return;
+                if (tgDraftBuf.length < 3800) tgDraftBuf += deltaText;
+                const nowMs = Date.now();
+                if (tgDraftBuf.trim().length < TELEGRAM_DRAFT_MIN_CHARS) return;
+                if (tgDraftLastAt > 0 && nowMs - tgDraftLastAt < TELEGRAM_DRAFT_THROTTLE_MS) return;
+                tgDraftLastAt = nowMs;
+                const preview = redactSecrets(tgDraftBuf.slice(0, 3800), env);
+                const ok = await sendTelegramDraft(job.channelId, tgDraftId, preview, env.TELEGRAM_BOT_TOKEN, fetcher, {
+                  threadId: job.threadId,
+                });
+                if (!ok) tgDraftFailed = true;
+              };
+
               try {
                 const res = await provider.stream(
                   {
@@ -540,8 +588,10 @@ export async function handleLLMQueueMessage(
                       if (codeExtractor) {
                         const segment = codeExtractor.push(delta);
                         await emitTextAndAttachments(segment.text, segment.attachments, segment.trailingText);
+                        if (segment.text) await maybeSendTelegramDraft(segment.text);
                       } else {
                         await emitTextAndAttachments(delta, []);
+                        await maybeSendTelegramDraft(delta);
                       }
                     },
                   },

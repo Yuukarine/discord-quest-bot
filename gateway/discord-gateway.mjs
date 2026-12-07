@@ -15,6 +15,10 @@ const MAX_IMAGES_PER_MESSAGE = 3;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const ALLOWED_IMAGE_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const ALLOWED_AUDIO_MIMES = new Set([
+  "audio/ogg", "audio/opus", "audio/mpeg", "audio/mp3", "audio/mp4",
+  "audio/m4a", "audio/x-m4a", "audio/wav", "audio/x-wav", "audio/webm",
+]);
 const SNOWFLAKE_RE = /^\d{1,20}$/;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -90,6 +94,32 @@ export function extractDiscordImageRefs(attachments) {
     }
   }
   return out;
+}
+
+export function extractDiscordAudioRef(attachments) {
+  if (!attachments) return undefined;
+  const list = typeof attachments.values === "function" ? [...attachments.values()] : Array.isArray(attachments) ? attachments : [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const mimeType = typeof item.contentType === "string" ? item.contentType.split(";")[0].trim().toLowerCase() : "";
+    if (!ALLOWED_AUDIO_MIMES.has(mimeType)) continue;
+    if (typeof item.size === "number" && item.size > MAX_IMAGE_BYTES) continue;
+    const url = typeof item.url === "string" ? item.url : "";
+    if (!url || url.length > 2048) continue;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.hash) continue;
+      if (!ALLOWED_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())) continue;
+      const durationSeconds = typeof item.duration === "number" && Number.isFinite(item.duration) && item.duration > 0
+        ? Math.trunc(item.duration)
+        : undefined;
+      if (durationSeconds !== undefined && durationSeconds > 180) continue;
+      return { url, mimeType, ...(durationSeconds ? { durationSeconds } : {}) };
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
 }
 
 export const loadDevVars = (env, devVarsPath = join(dirname(fileURLToPath(import.meta.url)), "..", ".dev.vars")) => {
@@ -266,7 +296,10 @@ export const startGateway = (env = process.env, {
       ? resolveInPlaceMentions(message.content, botUserId, message.mentions?.users)
       : message.content.trim();
     const images = extractDiscordImageRefs(message.attachments);
-    const prompt = rawPrompt || (images.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "");
+    const audio = extractDiscordAudioRef(message.attachments);
+    const prompt = rawPrompt
+      || (audio ? "Nghe và trả lời tin nhắn thoại này giúp mình." : "")
+      || (images.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "");
     if (!prompt || prompt.length > 4000) return;
     if (pending.size >= MAX_PENDING_DELIVERIES) {
       log("request_dropped", { category: "gateway_overloaded" });
@@ -298,6 +331,7 @@ export const startGateway = (env = process.env, {
           userId: message.author.id,
           gatewayStartedAt,
           ...(images.length ? { images } : {}),
+          ...(audio ? { audio } : {}),
           ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(isThread ? { isThread: true } : {}),
           ...(speakerName ? { speakerName } : {}),

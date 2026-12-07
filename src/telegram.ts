@@ -170,6 +170,11 @@ export async function sendTelegramChunk(
   return { messageId: lastMessageId };
 }
 
+import type { AudioAttachmentRef } from "./voice";
+import { MAX_AUDIO_BYTES, MAX_AUDIO_DURATION_SECONDS, normalizeAudioMime } from "./voice";
+import { deleteKnowledgeEntry, listKnowledgeEntries, upsertKnowledgeEntry } from "./knowledge-base";
+import { hasCapability } from "./permissions";
+
 /** Official Telegram Bot API standard emoji for "processing" (⏳ is rejected by Telegram REACTION_INVALID). */
 export const TELEGRAM_PROGRESS_REACTION = "👀";
 
@@ -199,6 +204,71 @@ export async function setTelegramReaction(
   }
 }
 
+/**
+ * Bot API 9.5+ live streaming preview via `sendMessageDraft`.
+ * Best-effort & silent on error so older clients or rate limits never interrupt final delivery.
+ */
+export async function sendTelegramDraft(
+  chatId: string,
+  draftId: number,
+  text: string,
+  token: string | undefined,
+  fetcher: typeof fetch,
+  options: { threadId?: string } = {},
+): Promise<boolean> {
+  if (!token || !tgId(chatId) || !Number.isInteger(draftId) || draftId <= 0 || !text.trim()) return false;
+  try {
+    const res = await fetcher(`${TELEGRAM_API_BASE}/bot${token}/sendMessageDraft`, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(4_000),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        draft_id: draftId,
+        text: text.slice(0, 4096),
+        ...(options.threadId && /^\d{1,20}$/.test(options.threadId)
+          ? { message_thread_id: Number(options.threadId) }
+          : {}),
+      }),
+    });
+    await res.body?.cancel().catch(() => undefined);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Attaches the persistent Mini App "Quản lý" menu button next to the Telegram chat input bar. */
+export async function setTelegramMenuButton(
+  chatId: string,
+  appOrigin: string,
+  token: string | undefined,
+  fetcher: typeof fetch,
+): Promise<boolean> {
+  if (!token || !/^\d{1,20}$/.test(chatId) || !appOrigin.startsWith("https://")) return false;
+  try {
+    const res = await fetcher(`${TELEGRAM_API_BASE}/bot${token}/setChatMenuButton`, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: Number(chatId),
+        menu_button: {
+          type: "web_app",
+          text: "Quản lý",
+          web_app: { url: `${appOrigin}/telegram/app` },
+        },
+      }),
+    });
+    await res.body?.cancel().catch(() => undefined);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 interface TelegramUpdate {
   update_id?: number;
   message?: {
@@ -209,6 +279,8 @@ interface TelegramUpdate {
     text?: string;
     caption?: string;
     photo?: Array<{ file_id?: string; file_size?: number }>;
+    voice?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
+    audio?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
     reply_to_message?: { message_id?: number; from?: { id?: number; is_bot?: boolean; username?: string } };
   };
   callback_query?: {
@@ -217,32 +289,57 @@ interface TelegramUpdate {
     message?: { message_id?: number; chat?: { id?: number; type?: string } };
     data?: string;
   };
+  inline_query?: {
+    id?: string;
+    from?: { id?: number; is_bot?: boolean; first_name?: string; username?: string };
+    query?: string;
+    chat_type?: string;
+  };
+}
+
+function extractTelegramAudioRef(message: NonNullable<TelegramUpdate["message"]>): AudioAttachmentRef | undefined {
+  const media = message.voice ?? message.audio;
+  if (!media || typeof media.file_id !== "string" || !/^[A-Za-z0-9_-]{8,200}$/.test(media.file_id)) return undefined;
+  if (typeof media.file_size === "number" && media.file_size > MAX_AUDIO_BYTES) return undefined;
+  if (typeof media.duration === "number" && media.duration > MAX_AUDIO_DURATION_SECONDS) return undefined;
+  const mimeType = normalizeAudioMime(media.mime_type) ?? "audio/ogg";
+  return {
+    telegramFileId: media.file_id,
+    mimeType,
+    ...(typeof media.duration === "number" && media.duration > 0 ? { durationSeconds: Math.trunc(media.duration) } : {}),
+  };
 }
 
 function extractTelegramPrompt(message: NonNullable<TelegramUpdate["message"]>, botUsername?: string): string | null {
   const raw = (message.text ?? message.caption ?? "").trim();
   const isDM = message.chat?.type === "private";
   const hasPhoto = Array.isArray(message.photo) && message.photo.length > 0;
+  const hasAudio = Boolean(extractTelegramAudioRef(message));
+  const mediaFallback = hasAudio
+    ? "Nghe và trả lời tin nhắn thoại này giúp mình."
+    : hasPhoto
+      ? "Mô tả hoặc phân tích hình ảnh này giúp mình."
+      : null;
   if (isDM) {
-    if (!raw) return hasPhoto ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : null;
+    if (!raw) return mediaFallback;
     return raw;
   }
   // Group chat: accept /ask <prompt>, @BotUsername <prompt>, or reply to bot message.
   const askMatch = raw.match(/^\/ask(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/i);
   if (askMatch) {
     const body = (askMatch[1] ?? "").trim();
-    return body || (hasPhoto ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : null);
+    return body || mediaFallback;
   }
   if (botUsername) {
     const escaped = botUsername.replace(/^@/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const mention = new RegExp(`@${escaped}\\b`, "i");
     if (mention.test(raw)) {
       const cleaned = raw.replace(mention, "").trim();
-      return cleaned || (hasPhoto ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : null);
+      return cleaned || mediaFallback;
     }
   }
   if (message.reply_to_message?.from?.is_bot && (!botUsername || message.reply_to_message.from.username?.toLowerCase() === botUsername.replace(/^@/, "").toLowerCase())) {
-    return raw || (hasPhoto ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : null);
+    return raw || mediaFallback;
   }
   return null;
 }
@@ -266,6 +363,8 @@ export const TELEGRAM_COMMANDS = [
   { command: "start", description: "Bắt đầu & hướng dẫn dùng Yuuka AI" },
   { command: "help", description: "Xem danh sách lệnh & cách dùng" },
   { command: "ask", description: "Hỏi Yuuka AI trong nhóm" },
+  { command: "summary", description: "Tóm tắt cuộc trò chuyện hiện tại trong trí nhớ" },
+  { command: "kb", description: "Xem hoặc quản lý kho kiến thức/FAQ riêng của nhóm" },
   { command: "settings", description: "Cài đặt AI, trí nhớ, đọc ảnh & tệp code cho nhóm" },
   { command: "dashboard", description: "Xem báo cáo hoạt động 48 giờ" },
   { command: "memory", description: "Bật/tắt trí nhớ 24 giờ cho bạn (on/off/status)" },
@@ -293,7 +392,8 @@ export async function handleTelegramSetup(
     });
   }
   const token = env.TELEGRAM_BOT_TOKEN;
-  const webhookUrl = `${new URL(requestUrl).origin}/telegram/webhook`;
+  const origin = new URL(requestUrl).origin;
+  const webhookUrl = `${origin}/telegram/webhook`;
   const tgJson = async (method: string, payload: Record<string, unknown>) => {
     const res = await fetcher(`${TELEGRAM_API_BASE}/bot${token}/${method}`, {
       method: "POST",
@@ -308,13 +408,13 @@ export async function handleTelegramSetup(
   };
   try {
     await tgJson("setMyDescription", {
-      description: "Yuuka AI · Trợ lý hỏi đáp thông minh, đọc hình ảnh, tự gửi code dài thành tệp, hiểu nhiều người cùng trò chuyện và có Ứng dụng Quản lý ngay trong Telegram.",
+      description: "Yuuka AI · Trợ lý hỏi đáp thông minh, nghe tin nhắn thoại, đọc ảnh, tự gửi code thành tệp, kho kiến thức FAQ nhóm, streaming trực tiếp & Ứng dụng Quản lý ngay trong Telegram.",
     });
     await tgJson("setMyShortDescription", {
-      short_description: "Trợ lý Yuuka AI · Hỏi đáp, đọc ảnh, tệp code & Ứng dụng Quản lý ngay trong Telegram.",
+      short_description: "Trợ lý Yuuka AI · Hỏi đáp, voice, đọc ảnh, FAQ nhóm & Ứng dụng Quản lý trong Telegram.",
     });
     const dmOnly = new Set(["panel", "admin_panel", "ai_control"]);
-    const groupOnly = new Set(["settings", "clean", "moderate", "ask"]);
+    const groupOnly = new Set(["settings", "clean", "moderate", "ask", "kb"]);
     const groupCommands = TELEGRAM_COMMANDS.filter(c => !dmOnly.has(c.command));
     const privateCommands = TELEGRAM_COMMANDS.filter(c => !groupOnly.has(c.command));
     await tgJson("setMyCommands", { commands: TELEGRAM_COMMANDS });
@@ -323,9 +423,14 @@ export async function handleTelegramSetup(
     await tgJson("setWebhook", {
       url: webhookUrl,
       secret_token: env.TELEGRAM_WEBHOOK_SECRET,
-      allowed_updates: ["message", "callback_query"],
+      allowed_updates: ["message", "callback_query", "inline_query"],
       drop_pending_updates: true,
     });
+    // Best-effort attach persistent Mini App "Quản lý" menu button for configured Telegram owners.
+    const ownerIds = [...telegramOwnerIds(env)];
+    const menuResults = await Promise.all(ownerIds.map(id => setTelegramMenuButton(id, origin, token, fetcher)));
+    const menuButtonsConfigured = menuResults.filter(Boolean).length;
+
     const [me, info] = await Promise.all([
       tgJson("getMe", {}),
       tgJson("getWebhookInfo", {}),
@@ -346,6 +451,7 @@ export async function handleTelegramSetup(
         last_error_message: info.last_error_message ?? null,
       },
       commands_registered: TELEGRAM_COMMANDS.length,
+      menu_buttons_configured: menuButtonsConfigured,
     }), { headers: { "Content-Type": "application/json" } });
   } catch (error) {
     return new Response(JSON.stringify({
@@ -385,6 +491,46 @@ export async function handleTelegramWebhook(
       replyMarkup,
     });
   };
+
+  // Telegram Inline Mode (@BotUsername <query> from any chat — instant privacy-safe quick cards).
+  if (update.inline_query?.id && update.inline_query.from?.id) {
+    const iq = update.inline_query;
+    const rawQ = typeof iq.query === "string" ? iq.query.trim().slice(0, 500) : "";
+    const botTag = env.TELEGRAM_BOT_USERNAME ? `@${env.TELEGRAM_BOT_USERNAME.replace(/^@/, "")}` : "Yuuka AI";
+    const results: Array<Record<string, unknown>> = [];
+    if (rawQ) {
+      results.push({
+        type: "article",
+        id: "ask_prompt",
+        title: `Hỏi Yuuka: ${rawQ.slice(0, 60)}`,
+        description: "Gửi nhanh câu hỏi kèm thẻ gọi Yuuka AI vào khung chat hiện tại",
+        input_message_content: {
+          message_text: `/ask ${rawQ}`,
+        },
+      });
+    }
+    results.push({
+      type: "article",
+      id: "yuuka_help",
+      title: `🤖 Giới thiệu ${botTag}`,
+      description: "Hỏi đáp AI, nghe tin nhắn thoại, đọc ảnh, tự gửi code thành tệp & kho kiến thức FAQ",
+      input_message_content: {
+        message_text: `🤖 ${botTag} · Trợ lý Yuuka AI\n• Dùng /ask <câu hỏi> hoặc trả lời trực tiếp tin nhắn của bot trong nhóm\n• Gửi ảnh hoặc tin nhắn thoại để Yuuka đọc & trả lời\n• Dùng /summary để tóm tắt mạch chat và /kb để xem FAQ nhóm`,
+      },
+    });
+    await telegramCall(
+      env.TELEGRAM_BOT_TOKEN,
+      "answerInlineQuery",
+      JSON.stringify({
+        inline_query_id: iq.id,
+        results,
+        cache_time: 10,
+        is_personal: true,
+      }),
+      fetcher,
+    ).catch(() => undefined);
+    return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+  }
 
   // Inline keyboard callbacks (both legacy tgpanel:* and Telegram-only interactive panels).
   if (update.callback_query?.from?.id && update.callback_query.message?.chat?.id) {
@@ -530,11 +676,13 @@ export async function handleTelegramWebhook(
   if (command === "start" || command === "help") {
     const botTag = env.TELEGRAM_BOT_USERNAME ? `@${env.TELEGRAM_BOT_USERNAME.replace(/^@/, "")}` : "@bot";
     const lines = [
-      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · đọc hình ảnh · tự gửi code dài thành tệp · hiểu nhiều người cùng trò chuyện).",
+      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · nghe tin nhắn thoại · đọc hình ảnh · tự gửi code dài thành tệp · kho kiến thức FAQ nhóm · hiểu nhiều người cùng trò chuyện).",
       "",
       isDM
-        ? "• Trong tin nhắn riêng này, bạn nhắn trực tiếp câu hỏi hoặc gửi ảnh kèm câu hỏi."
-        : `• Trong nhóm: dùng /ask <câu hỏi>, gọi ${botTag}, hoặc trả lời trực tiếp tin nhắn của mình.`,
+        ? "• Trong tin nhắn riêng này, bạn nhắn trực tiếp câu hỏi, gửi ảnh hoặc gửi tin nhắn thoại."
+        : `• Trong nhóm: dùng /ask <câu hỏi>, gọi ${botTag}, hoặc trả lời trực tiếp tin nhắn của mình (hỗ trợ ảnh & tin nhắn thoại).`,
+      "• /summary — Tóm tắt nhanh cuộc trò chuyện hiện tại trong trí nhớ.",
+      "• /kb — Xem hoặc quản lý kho kiến thức/FAQ riêng của nhóm.",
       "• /memory on | off | status — Bật hoặc tắt trí nhớ 24 giờ cho riêng bạn.",
       "• /forget — Xóa trí nhớ và bắt đầu cuộc trò chuyện mới.",
       "• /quota — Xem số lượt hỏi AI hôm nay của nhóm (làm mới lúc 00:00 giờ Việt Nam).",
@@ -573,10 +721,16 @@ export async function handleTelegramWebhook(
       fetcher,
     });
     if (extendedView) {
-      await renderOrEditTelegram(env.TELEGRAM_BOT_TOKEN!, chatId, extendedView, fetcher, {
-        replyToMessageId: messageId,
-        threadId,
-      });
+      const renderTasks: Array<Promise<unknown>> = [
+        renderOrEditTelegram(env.TELEGRAM_BOT_TOKEN!, chatId, extendedView, fetcher, {
+          replyToMessageId: messageId,
+          threadId,
+        }),
+      ];
+      if (isDM && tier !== "user" && (command === "panel" || command === "admin_panel")) {
+        renderTasks.push(setTelegramMenuButton(chatId, appOrigin, env.TELEGRAM_BOT_TOKEN, fetcher));
+      }
+      await Promise.allSettled(renderTasks);
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
   }
@@ -667,7 +821,85 @@ export async function handleTelegramWebhook(
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
-  const prompt = extractTelegramPrompt(msg, env.TELEGRAM_BOT_USERNAME);
+  if (command === "kb") {
+    if (isDM) {
+      await replyText(chatId, "Kho kiến thức/FAQ hoạt động theo từng nhóm Telegram. Hãy dùng /kb trong nhóm hoặc mở Ứng dụng Quản lý (/panel) để chỉnh từng nhóm.", messageId);
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+    }
+    const subMatch = commandArg.match(/^(list|add|del|delete)(?:\s+([\s\S]*))?$/i);
+    const sub = (subMatch?.[1] ?? "list").toLowerCase();
+    const rest = (subMatch?.[2] ?? "").trim();
+
+    if (sub === "list" || !commandArg) {
+      const entries = await listKnowledgeEntries(env.LLM_USAGE_DB, scope);
+      if (!entries.length) {
+        await replyText(
+          chatId,
+          "📚 Nhóm chưa có mục kiến thức/FAQ nào.\nQuản trị viên có thể thêm bằng:\n/kb add Tiêu đề | Nội dung chi tiết",
+          messageId,
+          undefined,
+          threadId,
+        );
+      } else {
+        const listText = entries.map(e => `#${e.id} · ${e.title}\n   ${e.content.slice(0, 120)}${e.content.length > 120 ? "..." : ""}`).join("\n");
+        await replyText(
+          chatId,
+          `📚 Kho kiến thức của nhóm (${entries.length}/30 mục):\n${listText}\n\nThêm: /kb add Tiêu đề | Nội dung · Xóa: /kb del <ID>`,
+          messageId,
+          undefined,
+          threadId,
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+    }
+
+    const canEditKb = tier === "owner" || await hasCapability(env, env.LLM_USAGE_DB, tgManagerKey(userId), "manage_ai_features", scope);
+    if (!canEditKb) {
+      await replyText(chatId, "Chỉ Chủ bot hoặc Quản trị viên được cấp quyền tính năng AI tại nhóm này mới được chỉnh kho kiến thức.", messageId, undefined, threadId);
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+    }
+    if (sub === "add") {
+      const sep = rest.indexOf("|");
+      if (sep < 1) {
+        await replyText(chatId, "Cú pháp: /kb add Tiêu đề ngắn | Nội dung chi tiết", messageId, undefined, threadId);
+        return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+      }
+      const res = await upsertKnowledgeEntry(env.LLM_USAGE_DB, {
+        scopeId: scope,
+        platform: "telegram",
+        title: rest.slice(0, sep),
+        content: rest.slice(sep + 1),
+        createdBy: tgManagerKey(userId),
+      });
+      await replyText(
+        chatId,
+        res.ok ? `✅ Đã lưu kiến thức #${res.entryId}: "${res.title}". Yuuka sẽ tự tra cứu khi thành viên hỏi liên quan.` : `⚠️ ${res.error}`,
+        messageId,
+        undefined,
+        threadId,
+      );
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+    }
+    if (sub === "del" || sub === "delete") {
+      const entryId = /^\d{1,10}$/.test(rest) ? Number(rest) : NaN;
+      const deleted = Number.isInteger(entryId) && await deleteKnowledgeEntry(env.LLM_USAGE_DB, scope, entryId);
+      await replyText(
+        chatId,
+        deleted ? `🗑️ Đã xóa mục kiến thức #${entryId}.` : "Không tìm thấy mục kiến thức cần xóa trong nhóm này.",
+        messageId,
+        undefined,
+        threadId,
+      );
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+    }
+    await replyText(chatId, "Dùng: /kb list · /kb add Tiêu đề | Nội dung · /kb del <ID>", messageId, undefined, threadId);
+    return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+  }
+
+  const isSummaryCmd = command === "summary";
+  const prompt = isSummaryCmd
+    ? `Hãy tóm tắt ngắn gọn cuộc trò chuyện hiện tại trong trí nhớ theo gạch đầu dòng: (1) Chủ đề chính, (2) Các điểm đã thống nhất/kết luận, (3) Việc cần làm hoặc câu hỏi còn mở.${commandArg ? ` Trọng tâm thêm: ${commandArg.slice(0, 300)}` : ""}`
+    : extractTelegramPrompt(msg, env.TELEGRAM_BOT_USERNAME);
   if (!prompt || prompt.length > 4000) {
     if (prompt && prompt.length > 4000) {
       await replyText(chatId, "Câu hỏi vượt giới hạn 4.000 ký tự.", messageId, undefined, threadId);
@@ -717,6 +949,19 @@ export async function handleTelegramWebhook(
     policy.memoryEnabled,
     policy.sharedContextMode,
   );
+  if (isSummaryCmd) {
+    const existingTurns = conversation && policy.memoryEnabled ? await store.history(conversation) : [];
+    if (!existingTurns.length) {
+      await replyText(
+        chatId,
+        "Chưa có lịch sử hội thoại nào trong trí nhớ để tóm tắt. Hãy bật /memory on (hoặc bật chế độ nhiều người cùng trò chuyện trong /settings) rồi trao đổi vài lượt nhé.",
+        messageId,
+        undefined,
+        threadId,
+      );
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+    }
+  }
   const requestKey = await hashGatewayMessageId(`${scope}:telegram:${messageId}`);
   const budget = new RequestBudget(env.LLM_USAGE_DB);
   const admission = await budget.admit(
@@ -744,6 +989,7 @@ export async function handleTelegramWebhook(
   }
   if (admission === "accepted") {
     const images = policy.visionEnabled ? extractTelegramPhotoRefs(msg) : [];
+    const audio = extractTelegramAudioRef(msg);
     const job: LLMQueueMessage = {
       platform: "telegram",
       requestKey,
@@ -758,6 +1004,7 @@ export async function handleTelegramWebhook(
       ...(conversation?.shared ? { sharedTopic: true } : {}),
       ...(conversation?.rootMessageId ? { rootMessageId: conversation.rootMessageId } : {}),
       ...(images.length ? { images } : {}),
+      ...(audio ? { audio } : {}),
     };
     try {
       await env.LLM_QUEUE.send(job);

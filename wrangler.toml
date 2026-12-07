@@ -19,6 +19,9 @@ max_batch_timeout = 1
 max_retries = 12
 max_concurrency = 10
 
+[ai]
+binding = "AI"
+
 [vars]
 LLM_BASE_URL = "https://api.vilao.ai/v1"
 LLM_API_FORMAT = "chat/completions"
@@ -26,6 +29,9 @@ LLM_FIRST_BYTE_TIMEOUT_MS = "18000"
 
 [env.staging]
 name = "discord-vietapi-worker-staging"
+
+[env.staging.ai]
+binding = "AI"
 
 [[env.staging.d1_databases]]
 binding = "LLM_USAGE_DB"
