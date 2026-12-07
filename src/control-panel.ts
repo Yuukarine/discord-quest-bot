@@ -1,7 +1,7 @@
 import { isOwner } from "./permissions";
 import type { Env } from "./llm-queue";
 
-type PanelEnv = Pick<Env, "BOT_OWNER_IDS" | "LLM_USAGE_DB" | "LLM_MODEL" | "SAFETY_MODEL">;
+type PanelEnv = Pick<Env, "BOT_OWNER_IDS" | "LLM_USAGE_DB" | "LLM_MODEL">;
 const CONFIRMATION_TTL_MS = 120_000;
 const pendingNonce = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
 const mentions = { parse: [] as string[] };
@@ -18,9 +18,9 @@ export async function panelView(env: PanelEnv) {
       description: "Chỉ chủ bot được dùng panel này trong DM. Thay đổi quyền cần xác nhận và được ghi audit.",
       fields: [
         { name: "Người quản lí (tối đa 25 gần nhất)", value: managers.results.filter(x => /^\d{1,20}$/.test(x.user_id)).map(x => `• ${x.user_id}`).join("\n") || "Chưa cấp quyền cho ai." },
-        { name: "Quota", value: "1.000 request AI/ngày/server · reset 00:00 Việt Nam. Chủ bot/người quản lí không bị tính lượt." },
-        { name: "DM & bảo mật", value: "DM: chủ bot và người quản lí. User thường bị từ chối. Không hiển thị API key. Safety luôn kiểm tra hai chiều." },
-        { name: "AI & module", value: `Chat: ${env.LLM_MODEL ? "đã chọn model" : "chưa chọn model"}; Guard: ${env.SAFETY_MODEL ? "đã chọn model" : "chưa chọn model"}; Delta Force: chờ API.` },
+        { name: "Quota", value: "2.000 request AI/ngày/nhóm · reset 00:00 Việt Nam. Chủ bot/người quản lí không bị tính lượt." },
+        { name: "DM & bảo mật", value: "DM: chủ bot và người quản lí. User thường bị từ chối. Không hiển thị API key. Đã bỏ bộ phân loại nội dung AI; vẫn che khóa bí mật." },
+        { name: "AI & module", value: `Chat: ${env.LLM_MODEL ? "đã chọn model" : "chưa chọn model"}; Bộ phân loại nội dung AI: đã gỡ; Delta Force: chờ API.` },
       ] }],
     components: [row(button("Làm mới / Danh sách", "panel:refresh", 1), button("Cấp quản lí", "panel:grant", 3), button("Thu hồi quyền", "panel:revoke", 4)),
       row(button("Điều khiển AI", "ai-control:open", 2), button("Dashboard server", "dashboard:open", 2))],

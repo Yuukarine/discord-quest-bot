@@ -11,9 +11,14 @@ export class SQLiteD1 {
   }
   prepare(sql) {
     const stmt = this.sqlite.prepare(sql); let values = [];
+    const isSelect = /^\s*SELECT\b/i.test(sql);
     const wrapped = {
       bind(...args) { values = args; return wrapped; },
-      _run() { const result = stmt.run(...values); return { success: true, meta: { changes: Number(result.changes) } }; },
+      _run() {
+        if (isSelect) return { success: true, results: stmt.all(...values), meta: { changes: 0 } };
+        const result = stmt.run(...values);
+        return { success: true, results: [], meta: { changes: Number(result.changes) } };
+      },
       async run() { return wrapped._run(); },
       async first() { return stmt.get(...values) ?? null; },
       async all() { return { success: true, results: stmt.all(...values), meta: {} }; },

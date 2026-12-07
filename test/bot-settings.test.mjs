@@ -30,7 +30,7 @@ describe('native guild AI settings',()=>{
   expect((await invoke(e,{...command(),guild_id:''})).data.content).toContain('chỉ dùng trong server');
  });
  it('changes only draft until Save and keeps fixed quota/safety out of configuration',async()=>{
-  const e=env(),a=await open(e);expect(JSON.stringify(a)).toContain('1.000');
+  const e=env(),a=await open(e);expect(JSON.stringify(a)).toContain('2.000');
   const b=await invoke(e,click('101',find(a,'memory')));
   expect((await getAIPolicy(e.LLM_USAGE_DB,{guildId:'333'})).memoryEnabled).toBe(false);
   expect((await invoke(e,click('101',find(b,'save')))).data.content).toContain('Đã lưu');

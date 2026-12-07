@@ -1,13 +1,33 @@
 /** Prior conversational turns only; instructions and runtime tools never belong here. */
 export interface ConversationTurn { role: "user" | "assistant"; content: string }
 
+export interface LLMImagePart {
+  dataUrl: string;
+  mimeType: string;
+}
+
 export interface LLMRequest {
   prompt: string;
   systemPrompt?: string;
   jsonMode?: boolean;
   history?: ConversationTurn[];
+  images?: LLMImagePart[];
 }
-export interface LLMProvider { complete(request: LLMRequest): Promise<string> }
+
+export interface StreamHooks {
+  onDelta: (delta: string) => Promise<void> | void;
+  signal?: AbortSignal;
+}
+
+export interface StreamResult {
+  emittedChars: number;
+  streamed: boolean;
+}
+
+export interface LLMProvider {
+  complete(request: LLMRequest): Promise<string>;
+  stream?(request: LLMRequest, hooks: StreamHooks): Promise<StreamResult>;
+}
 export type APIFormat = "chat/completions" | "responses" | "messages";
 
 export interface ProviderConfig {

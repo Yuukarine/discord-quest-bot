@@ -1,3 +1,4 @@
+import { AI_JOB_LEASE_MS } from "./request-budget";
 import { hashGatewayMessageId } from "./gateway-auth";
 import type { ConversationTurn } from "./llm";
 import type { Env } from "./llm-queue";
@@ -36,12 +37,13 @@ export class Conversations {
       this.db.prepare("DELETE FROM ai_conversation_buttons WHERE session_key = ?").bind(key),
     ]);
   }
-  async forget(key: string, now = Date.now()): Promise<void> {
+  async forget(key: string, _now = Date.now()): Promise<void> {
     await this.db.batch([
       this.db.prepare("UPDATE ai_conversations SET epoch = epoch + 1 WHERE session_key = ?").bind(key),
       this.db.prepare("DELETE FROM ai_conversation_turns WHERE session_key = ?").bind(key),
       this.db.prepare("DELETE FROM ai_conversation_buttons WHERE session_key = ?").bind(key),
-      // Erase cached answers in completed jobs for this user's session, not quota/audit metadata.
+      // Erase cached answers in jobs and chunk ledgers for this user's session, not quota/audit metadata.
+      this.db.prepare("UPDATE ai_job_chunks SET content = '' WHERE request_key IN (SELECT request_key FROM ai_jobs WHERE session_key = ?)").bind(key),
       this.db.prepare("UPDATE ai_jobs SET content = NULL WHERE session_key = ? AND status = 'completed'").bind(key),
     ]);
   }
@@ -78,8 +80,12 @@ export class Conversations {
         SELECT 1 FROM ai_jobs AS earlier JOIN ai_jobs AS current ON current.request_key = ?
         WHERE earlier.session_key = ? AND earlier.status != 'completed' AND earlier.rowid < current.rowid)
       ON CONFLICT(session_key) DO UPDATE SET request_key = excluded.request_key, lease_until = excluded.lease_until
-      WHERE ai_conversation_locks.lease_until < ?`).bind(key, requestKey, now + 240_000, requestKey, key, now).run();
+      WHERE ai_conversation_locks.lease_until < ?`).bind(key, requestKey, now + AI_JOB_LEASE_MS, requestKey, key, now).run();
     return result.meta.changes === 1;
+  }
+  async renewLock(key: string, requestKey: string, now = Date.now()): Promise<void> {
+    await this.db.prepare("UPDATE ai_conversation_locks SET lease_until = ? WHERE session_key = ? AND request_key = ?")
+      .bind(now + AI_JOB_LEASE_MS, key, requestKey).run();
   }
   async unlock(key: string, requestKey: string): Promise<void> {
     await this.db.prepare("DELETE FROM ai_conversation_locks WHERE session_key = ? AND request_key = ?").bind(key, requestKey).run();
@@ -99,8 +105,8 @@ export class Conversations {
 }
 interface ConversationInteraction {
   type: number; guild_id?: string; channel_id?: string; user?: { id?: string }; member?: { user?: { id?: string } };
-  data?: { name?: string; custom_id?: string; options?: Array<{name?:string;value?:unknown}>;
-    components?: Array<{ components?: Array<{custom_id?:string;value?:string}> }> };
+  data?: { name?: string; custom_id?: string; options?: Array<{ name?: string; value?: unknown }>;
+    components?: Array<{ components?: Array<{ custom_id?: string; value?: string }> }> };
 }
 export async function handleConversationInteraction(data: ConversationInteraction, env: Env): Promise<{ response: Response } | { prompt: string }> {
   const context = { isDM: !data.guild_id, guildId: data.guild_id, channelId: data.channel_id,
@@ -125,14 +131,14 @@ export async function handleConversationInteraction(data: ConversationInteractio
       if ((await store.state(key))?.enabled !== 1) await store.setEnabled(key, true);
     } else if (action !== "status") return { response: notice("Dùng /memory on, off hoặc status.") };
     const state = await store.state(key);
-    return { response: notice(`Memory của bạn trong kênh này: ${state?.enabled === 1 ? "bật" : "tắt"}; chính sách server/AI: ${policy.memoryEnabled && policy.allowed ? "cho phép" : "không cho phép"}. Opt-in tối đa 24 giờ, không tự gia hạn; dùng /forget để xóa. Chỉ lưu lượt chat đã qua guard, không đọc chat nền hay kênh khác.`) };
+    return { response: notice(`Memory của bạn trong kênh này: ${state?.enabled === 1 ? "bật" : "tắt"}; chính sách server/AI: ${policy.memoryEnabled && policy.allowed ? "cho phép" : "không cho phép"}. Opt-in tối đa 24 giờ, không tự gia hạn; dùng /forget để xóa. Chỉ lưu lượt chat đã che khóa bí mật và gửi thành công, không đọc chat nền hay kênh khác.`) };
   }
   const match = data.data?.custom_id?.match(/^chat:(continue|forget|send):([0-9a-f]{32})$/);
-  if (!match || ![3,5].includes(data.type)) return { response: notice("Nút hội thoại không hợp lệ.") };
+  if (!match || ![3, 5].includes(data.type)) return { response: notice("Nút hội thoại không hợp lệ.") };
   const [, action, token] = match, now = Date.now();
   const s = await store.state(key, now);
   const record = await env.LLM_USAGE_DB.prepare(`SELECT epoch, kind FROM ai_conversation_buttons
-    WHERE nonce = ? AND session_key = ? AND consumed_at IS NULL AND expires_at > ?`).bind(token, key, now).first<{epoch:number;kind:string}>();
+    WHERE nonce = ? AND session_key = ? AND consumed_at IS NULL AND expires_at > ?`).bind(token, key, now).first<{ epoch: number; kind: string }>();
   if (!record || !s || s.enabled !== 1 || s.epoch !== record.epoch) return { response: notice("Nút đã hết hạn, memory đã đổi hoặc không thuộc phiên của bạn. Dùng /ask để bắt đầu lại.") };
   if (action === "forget" && data.type === 3 && record.kind === "button") {
     await store.forget(key); return { response: notice("Đã xóa memory của bạn trong kênh này. Câu hỏi tiếp theo bắt đầu cuộc trò chuyện mới.") };
@@ -143,10 +149,10 @@ export async function handleConversationInteraction(data: ConversationInteractio
     await env.LLM_USAGE_DB.prepare("INSERT INTO ai_conversation_buttons(nonce, kind, session_key, epoch, expires_at) VALUES (?, 'modal', ?, ?, ?)")
       .bind(modal, key, s.epoch, Math.min(now + BUTTON_TTL_MS, s.expires_at)).run();
     return { response: response({ custom_id: `chat:send:${modal}`, title: "Tiếp tục trò chuyện với Yuuka",
-      components: [{type:1,components:[{type:4,custom_id:"prompt",label:"Câu hỏi tiếp theo (tính một request mới)",style:2,required:true,max_length:4000}]}] }, 9) };
+      components: [{ type: 1, components: [{ type: 4, custom_id: "prompt", label: "Câu hỏi tiếp theo (tính một request mới)", style: 2, required: true, max_length: 4000 }] }] }, 9) };
   }
   if (action === "send" && data.type === 5 && record.kind === "modal") {
-    const prompt = data.data?.components?.flatMap(x=>x.components ?? []).find(x=>x.custom_id === "prompt")?.value?.trim();
+    const prompt = data.data?.components?.flatMap(x => x.components ?? []).find(x => x.custom_id === "prompt")?.value?.trim();
     if (!prompt || prompt.length > 4000) return { response: notice("Câu hỏi phải từ 1 đến 4.000 ký tự.") };
     const claim = await env.LLM_USAGE_DB.prepare(`UPDATE ai_conversation_buttons SET consumed_at = ?
       WHERE nonce = ? AND session_key = ? AND consumed_at IS NULL AND expires_at > ?`).bind(now, token, key, now).run();

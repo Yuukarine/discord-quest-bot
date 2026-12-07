@@ -4,8 +4,6 @@ Bot Discord TypeScript gồm Cloudflare Worker + D1 + Queue và Node Gateway ch�
 Không còn VietAPI/Groq fallback, Weather, Wikipedia, runtime skill/persona cũ hoặc tool tự gọi API miễn phí.
 Delta Force được giữ riêng trong `archive/delta-force`, không import, không đăng ký lệnh, không nằm trong bundle.
 
-Hướng dẫn chạy online không cần bật máy: [Render + Cloudflare](docs/DEPLOY_RENDER_CLOUDFLARE.md).
-
 ## Quyền và quota — quy tắc hiện hành
 
 | Quyền lợi | Chủ bot | Người quản lí bot | Người dùng |
@@ -24,30 +22,30 @@ Hướng dẫn chạy online không cần bật máy: [Render + Cloudflare](docs
 Quyền Discord `Administrator`, `Manage Server`, `Moderate Members`, tên role “admin” hoặc lời AI không tự cấp quyền quản lí bot.
 Quyền quản lí bot cũng không tự cấp quyền ban/xoá tin/quản trị server Discord.
 
-- Mỗi server có **1.000 request AI/ngày**, reset 00:00 `Asia/Ho_Chi_Minh`.
-- Đây là 1.000 yêu cầu logic được nhận vào Queue, không phải 1.000 HTTP calls upstream.
-- Chủ bot/người quản lí bỏ qua quota hoàn toàn và không làm tăng bộ đếm server, kể cả khi server đã hết lượt.
-- DM chỉ dành cho hai cấp này, không tính lượt server. User thường bị từ chối ở Worker.
-- Input bị guard chặn hoặc upstream lỗi sau khi đã nhận job vẫn tiêu thụ một lượt của user thường.
+- Mỗi nhóm/server (Discord hoặc Telegram) có **2.000 request AI/ngày**, reset 00:00 `Asia/Ho_Chi_Minh`.
+- Đây là 2.000 yêu cầu logic được nhận vào Queue, không phải 2.000 HTTP calls upstream.
+- Chủ bot/người quản lí bỏ qua quota hoàn toàn và không làm tăng bộ đếm nhóm/server, kể cả khi đã hết lượt.
+- DM chỉ dành cho hai cấp này, không tính lượt nhóm/server. User thường bị từ chối ở Worker.
+- Upstream lỗi hoặc từ chối sau khi đã nhận job vẫn tiêu thụ một lượt của user thường.
 - `/ping`, thông báo Delta Force dormant, panel, AutoMod/moderation, profile, quota, status và các retry không tiêu thụ lượt AI.
-- Quota độc lập giữa các server và giữa production/staging (hai D1 riêng).
-- Một yêu cầu được phép thường gọi ba lượt upstream: guard input → chat → guard output. Khi lỗi tạm thời, mỗi bước thử tối đa 3 lần, nên tối đa 9 calls trong một vòng xử lý. Cần tính chi phí guard và retry riêng; quota nội bộ vẫn chỉ tính một câu hỏi.
+- Quota độc lập giữa các nhóm/server và giữa production/staging (hai D1 riêng).
+- Mỗi yêu cầu hợp lệ gọi trực tiếp model chat (`chat/completions` dùng SSE streaming, hỗ trợ **đọc hình ảnh đính kèm** tối đa 3 ảnh/lượt, <= 4 MiB/ảnh). Lỗi tạm thời trước khi stream mở được thử tối đa 3 lần; không retry mù sau khi đã phát một phần; quota nội bộ vẫn chỉ tính một câu hỏi (provider vẫn có thể tính phí từng HTTP call).
+- **Code-as-file**: block code dài (`>= 25` dòng hoặc `>= 1.200` ký tự) được tự động tách thành tệp đính kèm (`code-N.<ext>`) đã che bí mật (giới hạn Discord 10 MiB / Telegram 50 MiB); đoạn code ngắn vẫn hiển thị trực tiếp trong tin nhắn.
+- **Telegram song song (`POST /telegram/webhook`)**: dùng chung lõi RBAC (`TELEGRAM_OWNER_IDS` + `bot_managers` `tg:<id>`), giới hạn DM owner/manager, quota 2.000/ngày/nhóm (`tg:<chatId>`), memory opt-in 24h, vision ảnh và gửi tệp code (`sendDocument`). Mặc định ngủ đông (HTTP 503) khi chưa cấu hình `TELEGRAM_BOT_TOKEN` & `TELEGRAM_WEBHOOK_SECRET`.
 
 ## Luồng hiện tại
 
 ```text
 Slash command / interaction → xác minh chữ ký Discord ─┐
-Gateway guild mention / DM → HMAC → Worker ────────────┤
-                                                     ↓
-                        D1 phân quyền → quota theo server → Queue
-                                                     ↓
-                                 guard input → AI → guard output
-                                                     ↓
-                             D1 lưu kết quả an toàn → trả Discord
+Gateway guild mention / DM (+ ảnh) → HMAC → Worker ────┼─→ D1 phân quyền → quota 2.000/nhóm → Queue
+Telegram webhook (+ ảnh) → secret token → Worker ──────┘                         ↓
+                                            AI SSE stream (+ Vision) → tách code dài ra file + gom đoạn + redactSecrets
+                                                                                 ↓
+                                            D1 ledger ai_job_chunks (jobId + seq) → gửi Discord / Telegram nối tiếp
 ```
 
-Chỉ nhận guild mention trong server. DM không cần mention nhưng Worker vẫn kiểm quyền chủ bot/quản lí.
-Không có quyền thực thi tool, tìm web, gửi media hay thao tác quản trị server từ nội dung AI.
+Chỉ nhận guild mention trong server Discord (hoặc `/ask` / `@BotUsername` / reply bot trong nhóm Telegram). DM không cần mention nhưng Worker vẫn kiểm quyền chủ bot/quản lí.
+Không có quyền thực thi tool, tìm web hay thao tác quản trị server từ nội dung AI.
 Hội thoại nhiều lượt opt-in đã có: server bật memory trong `/settings`, người dùng bật `/memory on` (tham số slash `action:on`). Có `/forget` và nút Tiếp tục bằng modal, không cần Message Content Intent. Xem `docs/CONVERSATIONS.md`.
 
 Nhánh quản trị riêng: signed Discord interaction → owner/appointed manager → kiểm quyền Discord
@@ -58,13 +56,11 @@ AutoMod/moderation đã có mã và test local, **chưa bật rule, đăng ký l
 ## Hội thoại và vận hành lấy cảm hứng Waku
 
 - `/settings` trong server: owner/appointed manager chỉnh AI, memory và channel allowlist qua draft Save/Cancel/Reload, kiểm version và audit metadata.
-- `/memory action:on|off|status`: consent cá nhân theo kênh tối đa24h; `/forget` xóa ngữ cảnh, không tự gia hạn consent. Không đọc chat nền, không token-saving.
+- `/memory action:on|off|status`: consent cá nhân theo kênh tối đa 24h; `/forget` xóa ngữ cảnh, không tự gia hạn consent. Không đọc chat nền, không token-saving.
 - Câu trả lời có nút **Tiếp tục** mở modal và **Cuộc trò chuyện mới** khi memory được phép. Câu tiếp theo là request mới, retry không tính lại.
-- Owner DM `/ai-control` hoặc nút trong `/panel`: pause/resume AI toàn bot có xác nhận. Guard không bị tắt.
-- `/dashboard`: metadata server cho owner/manager; tổng quan server hoạt động48h trong DM chỉ owner, có phân trang. Không prompt/output/key.
-- Backpressure3 pending jobs/phiên, FIFO lock, tổng deadline giao Discord60s, queue12 retries. Đây là giới hạn độ tin cậy kỹ thuật, không phải token budget.
-
-Mã/test local, **chưa activation remote**. Hướng dẫn, TTL, privacy và giới hạn retry trong `docs/CONVERSATIONS.md`.
+- Owner DM `/ai-control` hoặc nút trong `/panel`: pause/resume AI toàn bot có xác nhận.
+- `/dashboard`: metadata server cho owner/manager; tổng quan server hoạt động 48h trong DM chỉ owner, có phân trang. Không prompt/output/key.
+- Backpressure 3 pending jobs/phiên, FIFO lock, lease 870s, queue 12 retries, `max_concurrency = 10`. Đây là giới hạn độ tin cậy kỹ thuật, không phải token budget.
 
 ## Provider mới
 
@@ -72,9 +68,9 @@ Base URL từ ảnh: `https://api.vilao.ai/v1`.
 
 | Endpoint trong ảnh | Tình trạng ở bản này |
 | --- | --- |
-| `POST /chat/completions` | Adapter chat mặc định |
-| `POST /responses` | Adapter text Responses |
-| `POST /messages` | Adapter text Messages |
+| `POST /chat/completions` | Adapter chat mặc định (hỗ trợ SSE incremental streaming + Vision ảnh đầu vào) |
+| `POST /responses` | Adapter text + Vision Responses |
+| `POST /messages` | Adapter text + Vision Messages |
 | `GET /models` | `npm run models`, chỉ in model ID |
 | `POST /embeddings` | Chưa bật, không cần cho chat hiện tại |
 | `POST /images/generations`, `/images/edits` | Chưa bật |
@@ -82,33 +78,21 @@ Base URL từ ảnh: `https://api.vilao.ai/v1`.
 | `POST /videos`, `GET /videos/:id`, `GET /videos/:id/content` | Chưa bật |
 
 Chọn đúng `LLM_MODEL` từ tài khoản của bạn; không tự đoán model ID. Đặt `LLM_API_FORMAT` thành
-`chat/completions`, `responses` hoặc `messages`. Adapter được test bằng fixture; khả năng truy cập thật,
-header/wire format cụ thể của nhà cung cấp và model cần xác minh bằng key của bạn trước khi deploy.
-Không tự fallback sang nguồn cũ. Không gửi key vào Discord hoặc repository.
+`chat/completions`, `responses` hoặc `messages`. Không tự fallback sang nguồn cũ. Không gửi key vào Discord hoặc repository.
 
-### API bị miss và giới hạn kỹ thuật
+### SSE Streaming, API bị miss và giới hạn kỹ thuật
 
-- Mỗi phản hồi được kiểm HTTP status, JSON envelope, text không rỗng và cờ kết thúc trước khi chấp nhận; không gọi thêm model chỉ để “xác nhận”. Đây là xác nhận định dạng/hoàn tất, không phải bảo đảm câu trả lời đúng sự thật.
-- Lỗi mạng, timeout, HTTP 408/429/5xx, stream đứt, JSON lỗi, text rỗng hoặc cờ bị cắt → thử lại cùng yêu cầu, tối đa **3 attempts** mỗi bước, timeout **15 giây/attempt**, backoff 250/750 ms. Với 429/503 có `Retry-After`, chờ theo header nhưng tối đa 5 giây.
-- Không retry lỗi key/quyền/HTTP 4xx khác, safety refusal hoặc verdict từ chối hợp lệ. Hết lượt thử thì báo lỗi an toàn, không lặp vô hạn.
-- Discord gửi lỗi → dùng lại kết quả đã qua guard, không gọi lại AI. Một upstream timeout có thể đã xử lý và tính phí trước khi mất phản hồi; không cam kết exactly-once ở nhà cung cấp.
-- **Không có ngân sách token/ngày, ép trả lời ngắn, tự tóm tắt để tiết kiệm token hoặc fallback model rẻ.** `chat/completions` và `responses` không gửi token cap.
-- Riêng `messages` bắt buộc tham số `max_tokens`: mặc định technical ceiling 16384, điều chỉnh `LLM_MESSAGES_MAX_TOKENS` theo khả năng model. Vẫn giữ timeout, response envelope 256 KiB và giới hạn payload Discord để tránh treo/tràn dữ liệu; đây không phải cơ chế tiết kiệm chi phí token.
+- Với `chat/completions`, Worker bật `stream: true`, tách block code dài ra tệp đính kèm (`>= 25` dòng hoặc `>= 1.200` ký tự), gom delta theo đoạn (~1.800 ký tự cho Discord / ~3.800 ký tự cho Telegram hoặc 4s) có bảo toàn code fence và holdback tail, che bí mật (`redactSecrets`), lưu vào `ai_job_chunks` theo `seq` và gửi từng đoạn nối tiếp kèm `nonce` idempotent, pacing 350ms và xử lý HTTP `429`.
+- Lỗi mạng/timeout/408/429/5xx trước khi mở stream thử lại tối đa **3 attempts** trong cửa sổ chung `780.000 ms` (lease `870.000 ms`), backoff 250/750 ms (`Retry-After` capped 5 giây).
+- Sau khi đã gửi một phần, lỗi stream/gửi tin/crash sẽ **không gọi lại LLM** và **không lặp lại các đoạn đã gửi**, chỉ gửi nốt chunk `pending` + 1 thông báo dừng rõ ràng.
+- Giới hạn tài nguyên thực tế (không "unlimited"): JSON không stream 256 KiB; SSE 64 KiB/dòng, 16 MiB raw wire, 60.000 ký tự xuất và tối đa 35 tin/lượt; ảnh đính kèm tối đa 3 ảnh <= 4 MiB/ảnh; tệp code tối đa 5 tệp trong trần nền tảng (Discord 10 MiB / Telegram 50 MiB).
 
-## Lớp an toàn
+## Bảo mật (không còn `SAFETY_MODEL`)
 
 Đọc chi tiết `docs/SECURITY.md`.
 
-- Bắt buộc chọn `SAFETY_MODEL`; có thể đặt `SAFETY_API_KEY` và `SAFETY_BASE_URL` riêng.
-- Ưu tiên classifier đáng tin cậy, khác model không kiểm duyệt. Dùng chính một model không kiểm duyệt làm guard không tạo ra bảo đảm an toàn.
-- Guard lỗi, timeout, JSON sai hoặc category lạ → **fail closed**, không chuyển nội dung AI thô tới Discord.
-- `RELAXED_GUILD_IDS`: danh sách guild IDs được nới sắc thái.
-- `RELAXED_CHANNEL_IDS`: danh sách cặp `GUILD_ID:CHANNEL_ID`, không phải channel ID độc lập.
-- Relaxed cho phép ngôn ngữ người lớn/chửi nhẹ không nhắm mục tiêu, tranh luận và bạo lực hư cấu không đồ hoạ;
-  không tắt chặn nội dung tình dục trẻ em, bạo lực tình dục, tình dục tường minh, hướng dẫn gây hại nghiêm trọng,
-  tự hại, thù ghét nhắm mục tiêu, xâm phạm riêng tư hoặc lạm dụng mã độc.
-- DM luôn strict. Chủ bot/người quản lí chỉ miễn quota, **không miễn safety**.
-- Lớp này giảm rủi ro, không cam kết chặn được mọi prompt injection hoặc mọi nội dung không phù hợp.
+- Đã loại bỏ hoàn toàn bộ phân loại `SafetyGuard` / `SAFETY_MODEL` và biến `RELAXED_*` theo yêu cầu chủ bot.
+- Vẫn duy trì che khóa bí mật (`redactSecrets`, bao gồm Discord/Telegram token và `SAFETY_API_KEY` cũ nếu còn), RBAC 3 cấp (`owner`/`manager`/`user`), giới hạn DM cho owner/manager, quota 2.000/ngày, phòng chống SSRF trên provider/gateway/vision, AutoMod, moderation có xác nhận và cô lập `archive/delta-force`.
 
 ## Cài và kiểm tra local
 
@@ -122,11 +106,7 @@ npm run check
 npm run security:audit
 ```
 
-Bổ sung key/model, Discord IDs và `BOT_OWNER_IDS` trong `.dev.vars` bằng trình soạn thảo.
-`npm run models` gọi endpoint thật khi có `LLM_API_KEY`; không chạy nếu chưa muốn dùng key.
-`.dev.vars`, `.env*`, node_modules, dist và local state đều được bỏ qua bởi Git.
-
-Migrations phải đầy đủ **0001–0009**, gồm schema job/quota, roles/audit, guild actions, DM panel confirmations, AI settings và opt-in conversation data. Giữ migrations cũ để nâng cấp có thứ tự; không xoá database để thay schema.
+Migrations phải đầy đủ **0001–0011**, gồm schema job/quota (2.000/ngày + index), roles/audit, guild actions, DM panel confirmations, AI settings, opt-in conversation data và ledger `ai_job_chunks` cho incremental streaming.
 
 Migrations local (không tác động Cloudflare remote):
 
@@ -135,16 +115,12 @@ npx wrangler d1 migrations apply discord-vietapi-llm-usage --local
 npx wrangler dev --local
 ```
 
-`GET /health`: tiến trình sống. `GET /ready`: cấu hình AI/guard/Queue và schema D1 sẵn sàng;
-không xác minh key/model thật, quyền Discord thật hay tình trạng upstream.
+`GET /health`: tiến trình sống. `GET /ready`: cấu hình AI/Queue và schema D1 (`0001–0011`) sẵn sàng trong 1 batch (không yêu cầu `SAFETY_MODEL`).
 
 ## Triển khai staging trước
 
 Tên Worker/D1/Queue cũ được giữ để không vô tình tạo/mất tài nguyên Cloudflare.
-Tên chứa `vietapi` chỉ là nhãn hạ tầng, không phải provider đang sử dụng.
 Staging có D1 `discord-vietapi-llm-usage-staging`, **không dùng chung D1 production**.
-
-Các lệnh dưới đây là thao tác remote, phải kiểm tra tài khoản và môi trường trước khi tự chạy:
 
 ```sh
 # Chỉ tạo queue nếu chưa tồn tại.
@@ -156,10 +132,6 @@ npx wrangler secret put GATEWAY_SHARED_SECRET --env staging
 npx wrangler secret put BOT_OWNER_IDS --env staging
 npx wrangler secret put LLM_API_KEY --env staging
 npx wrangler secret put LLM_MODEL --env staging
-npx wrangler secret put SAFETY_MODEL --env staging
-# Nếu guard có nguồn riêng:
-npx wrangler secret put SAFETY_API_KEY --env staging
-npx wrangler secret put SAFETY_BASE_URL --env staging
 npm run deploy:staging
 ```
 
@@ -187,11 +159,13 @@ Xem `docs/CONTROL_PANEL.md`. Luồng: owner → `panel` hoặc `/panel` → Cấ
 Nút xác nhận có nonce D1 bound owner, dùng một lần; Huỷ vô hiệu pending thay vì chỉ ẩn giao diện.
 Không nhận API key qua panel. Owner IDs chỉ đổi qua cấu hình vận hành, không thể bị tự thu hồi trong panel.
 
-## Quản trị server
+## Quản trị server và công cụ phát triển đã áp dụng
 
 - **AutoMod:** `/automod` xem rule, chuẩn bị rule chặn mention hoặc từ khoá, bật/cập nhật/tắt sau xác nhận. Chỉ thay hai rule có tên riêng và do bot tạo; không ghi đè rule của người khác. Rule có tác dụng cấp server, không chỉ chat với bot; xem kỹ preview vì preset không cấu hình role/channel exemptions.
 - **Discord REST:** `/moderate` timeout, gỡ timeout, kick, ban hoặc xoá **một** tin nhắn, có live permission/hierarchy/channel checks, confirmation và audit. Owner/manager bot không vượt quyền Discord của server.
 - **discord.js:** thay transport Gateway Node tự viết; SDK xử lí heartbeat/reconnect/message events. Worker vẫn giữ REST, phân quyền, quota và safety; SDK không nằm trong prompt AI.
+- **`workers-profiling`:** đã dùng để thêm smoke profiler Node/V8 local, không giả nhận là profile Cloudflare production. Chạy `npm run profile:local -- --outdir /tmp/bot-profile-UNIQUE_RUN --iterations 1000` sau build. Xem `docs/PERFORMANCE.md`.
+- **`sharp-edges`:** đã review các ranh giới cấu hình/auth và harden DM confirmations chống replay/expiry/cancel sai. Xem phạm vi, test và giới hạn tại `docs/SECURITY_REVIEW.md`.
 
 Không có thao tác remote nào được tự thực hiện bởi các bước áp dụng này. Trước activation phải xác nhận app/account/server staging, migrations và quyền Discord tối thiểu. Không cấp Administrator chỉ để mọi thứ “chạy được”.
 
@@ -211,4 +185,6 @@ Lặp lại có chủ đích cho production nếu cần; revoke key tại nhà c
 
 ## Tham khảo và hướng phát triển
 
+- `docs/RESEARCH.md`: Waku, công cụ quản lí Discord, skills đã rà nguồn/audit và đề xuất thêm bớt.
+- `.agents/skills`: chỉ phục vụ agent viết/review code, không phải tính năng runtime của bot.
 - `archive/delta-force`: chỉ phục hồi khi có quyền API và adapter/test mới.

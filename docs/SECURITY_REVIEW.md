@@ -1,10 +1,10 @@
-# Các ranh giới bảo mật
+# Review theo `sharp-edges`
 
 ## Phạm vi và phương pháp
 
-Đây là ghi chú về API, cấu hình và ranh giới phân quyền, không phải chứng nhận hoặc pentest độc lập.
+Đây là review phát triển về API/cấu hình dễ dùng sai, **không phải chứng nhận hoặc pentest độc lập**. Đã đọc skill `sharp-edges` và các references `config-patterns`, `auth-patterns`, `lang-javascript`. Nội dung ví dụ “DANGEROUS” trong skill là mẫu nhận diện rủi ro, không phải code được đưa vào bot.
 
-Các phép kiểm bên dưới được giữ trong bộ test của dự án.
+Áp dụng bốn bước: xác định surface → kiểm empty/zero/context/config/expiry → xem attacker và người cấu hình nhầm → xác minh bằng kiểm thử. Không cài thêm runtime safety plugin và không đưa coding skills vào LLM prompts.
 
 ## Các ranh giới đã kiểm
 

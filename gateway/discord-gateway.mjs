@@ -8,9 +8,52 @@ import {
   shouldIgnoreDiscordMessage,
   signGatewayRequest,
 } from "./gateway-core.mjs";
+
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000];
+const MAX_PENDING_DELIVERIES = 50;
+const MAX_IMAGES_PER_MESSAGE = 3;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const ALLOWED_IMAGE_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const SNOWFLAKE_RE = /^\d{1,20}$/;
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (event, details = {}) => console.log(JSON.stringify({ component: "gateway", event, ...details }));
+
+function isPrivateOrLoopbackHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) return true;
+  if (/^127\.|^10\.|^0\.|^169\.254\.|^192\.168\./.test(host)) return true;
+  const m = host.match(/^172\.(\d+)\./);
+  if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
+  if (host === "::1" || host === "::" || /^(?:fe80|fc|fd)/i.test(host)) return true;
+  return false;
+}
+
+export function extractDiscordImageRefs(attachments) {
+  if (!attachments) return [];
+  const list = typeof attachments.values === "function" ? [...attachments.values()] : Array.isArray(attachments) ? attachments : [];
+  const out = [];
+  for (const item of list) {
+    if (out.length >= MAX_IMAGES_PER_MESSAGE) break;
+    if (!item || typeof item !== "object") continue;
+    const rawMime = typeof item.contentType === "string" ? item.contentType.split(";")[0].trim().toLowerCase() : "";
+    const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+    if (!ALLOWED_IMAGE_MIMES.has(mimeType)) continue;
+    if (typeof item.size === "number" && item.size > MAX_IMAGE_BYTES) continue;
+    const url = typeof item.url === "string" ? item.url : "";
+    if (!url || url.length > 2048) continue;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.hash) continue;
+      if (!ALLOWED_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())) continue;
+      out.push({ url, mimeType });
+    } catch {
+      continue;
+    }
+  }
+  return out;
+}
 
 export const loadDevVars = (env, devVarsPath = join(dirname(fileURLToPath(import.meta.url)), "..", ".dev.vars")) => {
   try {
@@ -24,11 +67,13 @@ export const loadDevVars = (env, devVarsPath = join(dirname(fileURLToPath(import
 };
 
 export const sendTyping = async (channelId, token, fetcher = fetch) => {
+  if (!SNOWFLAKE_RE.test(String(channelId ?? ""))) return;
   try {
-    await fetcher(`https://discord.com/api/v10/channels/${channelId}/typing`, {
+    const res = await fetcher(`https://discord.com/api/v10/channels/${channelId}/typing`, {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
       headers: { Authorization: `Bot ${token}` },
     });
+    await res?.body?.cancel?.().catch?.(() => undefined);
   } catch { /* best effort */ }
 };
 
@@ -47,6 +92,7 @@ export const deliverToWorker = async ({ body, workerUrl, sharedSecret, fetcher =
         redirect: "error",
         signal: AbortSignal.timeout(15_000),
       });
+      await response?.body?.cancel?.().catch?.(() => undefined);
       const category = response.status === 202 ? "success"
         : response.status === 409 ? "duplicate"
           : response.status === 401 || response.status === 403 ? "auth_failure"
@@ -88,7 +134,8 @@ export const startGateway = (env = process.env, {
   if (!token || !botUserId || !workerUrl || !sharedSecret) throw new Error("Missing gateway staging configuration");
   if (!validGatewaySecret(sharedSecret)) throw new Error("GATEWAY_SHARED_SECRET must have at least 32 characters, no whitespace and no placeholder value");
   const upstream = new URL(workerUrl);
-  if (upstream.protocol !== "https:" || upstream.username || upstream.password || upstream.search || upstream.hash) {
+  if (upstream.protocol !== "https:" || upstream.username || upstream.password || upstream.search || upstream.hash
+    || isPrivateOrLoopbackHost(upstream.hostname)) {
     throw new Error("STAGING_WORKER_URL must be HTTPS without credentials, query or fragment");
   }
   if (env.GATEWAY_VALIDATE_ONLY === "1") {
@@ -128,8 +175,15 @@ export const startGateway = (env = process.env, {
       content: message.content, author: message.author, webhook_id: message.webhookId || undefined,
     };
     if (message.system || shouldIgnoreDiscordMessage(normalized, botUserId) || typeof message.content !== "string") return;
-    const prompt = message.guildId ? extractMentionPrompt(message.content, botUserId) : message.content.trim();
-    if (prompt === null || seen.has(message.id)) return;
+    const rawPrompt = message.guildId ? extractMentionPrompt(message.content, botUserId) : message.content.trim();
+    if (rawPrompt === null || seen.has(message.id)) return;
+    const images = extractDiscordImageRefs(message.attachments);
+    const prompt = rawPrompt || (images.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "");
+    if (!prompt || prompt.length > 4000) return;
+    if (pending.size >= MAX_PENDING_DELIVERIES) {
+      log("request_dropped", { category: "gateway_overloaded" });
+      return;
+    }
     seen.add(message.id);
     // Keep only replay IDs, never prompt/output history. Worker is the durable dedupe authority.
     if (seen.size > 1_000) seen.delete(seen.values().next().value);
@@ -141,8 +195,16 @@ export const startGateway = (env = process.env, {
       const timer = setInterval(() => { void Promise.resolve().then(send).catch(() => undefined); }, 8_000);
       typingTimers.add(timer);
       try {
-        const body = JSON.stringify({ messageId: message.id, channelId: message.channelId, prompt,
-          guildId: normalized.guild_id, userId: message.author.id, gatewayStartedAt });
+        const payload = {
+          messageId: message.id,
+          channelId: message.channelId,
+          prompt,
+          guildId: normalized.guild_id,
+          userId: message.author.id,
+          gatewayStartedAt,
+          ...(images.length ? { images } : {}),
+        };
+        const body = JSON.stringify(payload);
         await deliver({ body, workerUrl, sharedSecret });
         log("request_complete", { gateway_ms: Date.now() - gatewayStartedAt });
       } catch {

@@ -1,6 +1,7 @@
 name = "discord-vietapi-worker"
 main = "src/index.ts"
 compatibility_date = "2025-03-21"
+compatibility_flags = ["fetch_redirect_error"]
 
 [[d1_databases]]
 binding = "LLM_USAGE_DB"
@@ -16,13 +17,11 @@ queue = "discord-vietapi-llm"
 max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 12
-max_concurrency = 2
+max_concurrency = 10
 
 [vars]
 LLM_BASE_URL = "https://api.vilao.ai/v1"
 LLM_API_FORMAT = "chat/completions"
-RELAXED_GUILD_IDS = ""
-RELAXED_CHANNEL_IDS = ""
 
 [env.staging]
 name = "discord-vietapi-worker-staging"
@@ -41,13 +40,11 @@ queue = "discord-vietapi-llm-staging"
 max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 12
-max_concurrency = 2
+max_concurrency = 10
 
 [env.staging.vars]
 LLM_BASE_URL = "https://api.vilao.ai/v1"
 LLM_API_FORMAT = "chat/completions"
-RELAXED_GUILD_IDS = ""
-RELAXED_CHANNEL_IDS = ""
 
 [env.staging.triggers]
 crons = ["0 * * * *"]

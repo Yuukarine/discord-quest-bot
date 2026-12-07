@@ -2,12 +2,12 @@
 
 ## Đã áp dụng ở đâu?
 
-Tài liệu đo hiệu năng Worker. Chưa thu production profile. Tham khảo [hướng dẫn profiling production chính thức](https://developers.cloudflare.com/workers/observability/profiling-in-production/).
+`workers-profiling` là skill phát triển, không phải chức năng runtime và không được đưa vào prompt AI. Đã đọc [hướng dẫn profiling production chính thức](https://developers.cloudflare.com/workers/observability/profiling-in-production/). Chưa có xác nhận account, Worker, môi trường và deployed version nên **chưa thu production profile**, chưa cài hoặc đăng nhập `cf` và chưa thay đổi tài nguyên remote.
 
 Thêm một smoke profiler **offline Node/V8**, không giả nhận là Cloudflare production profiling:
 
 ```bash
-cd discord-quest-bot
+cd /home/yuukari_ne/My-Project/bot-agent-main
 npm run build
 npm run profile:local -- --outdir /tmp/bot-worker-profile-YOUR_UNIQUE_RUN --iterations 1000
 ```

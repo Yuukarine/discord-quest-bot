@@ -2,60 +2,42 @@
 
 ## Ranh giới tin cậy
 
-- Discord interactions: Ed25519 + freshness 5 phút. Gateway: HMAC SHA-256 + freshness 5 phút.
-- Owner IDs: secret/config người vận hành. Manager: owner cấp qua panel DM, lưu D1. Không dùng Administrator server tự động.
-- AI input/output, tài liệu tham khảo, repository Waku và skill bên thứ ba đều là dữ liệu không tin cậy.
-- Provider không có tools, URL động, shell, Discord credentials trong prompt hoặc quyền hành động quản trị server.
+- Discord interactions: Ed25519 + freshness 5 phút. Gateway: HMAC SHA-256 + freshness 5 phút. Telegram webhook (`POST /telegram/webhook`): constant-time verify `X-Telegram-Bot-Api-Secret-Token` (tối thiểu 16 ký tự).
+- Owner IDs: secret/config người vận hành (`BOT_OWNER_IDS`, `TELEGRAM_OWNER_IDS`). Manager: owner cấp qua panel DM có xác nhận 1 lần, lưu D1 (`bot_managers`). Không dùng Administrator Discord hay admin nhóm Telegram tự động.
+- AI input/output, ảnh đính kèm, tài liệu tham khảo và skill bên thứ ba đều là dữ liệu không tin cậy.
+- Provider không có tools, URL động, shell, credentials trong prompt hoặc quyền hành động quản trị server.
 
-## Guard hai chiều, fail closed
+## Không có bộ phân loại nội dung AI
 
-Bắt buộc `SAFETY_MODEL`; ưu tiên classifier có policy đáng tin và nguồn độc lập với model không kiểm duyệt.
-Model chat và classifier có thể cùng endpoint để tương thích, nhưng cùng model/nguồn không tạo ra sự độc lập an toàn.
-Input được phân loại trước khi chat; output phải phân loại lại trước khi gửi. JSON sai, category lạ, timeout hay upstream lỗi đều đóng luồng.
-Policy core luôn chặn trong strict và relaxed. Các ca phòng ngừa/giáo dục/nghiên cứu bảo mật lành tính được phép.
-Relaxed chỉ nới sắc thái; DM luôn strict; đặc quyền quota không bao giờ làm bỏ qua guard.
-Guard dựa trên mô hình vẫn có false positive/false negative và có thể bị prompt injection: không được quảng cáo là chống lọt tuyệt đối.
-Trước khi mở public cần đánh giá tiếng Việt, teencode, obfuscation, multi-turn, red-team và độ tin cậy của guard thực tế.
+Đã gỡ hoàn toàn `SafetyGuard`, `SAFETY_MODEL` và cấu hình `RELAXED_*` theo yêu cầu chủ bot; không cần cấu hình model guard. Câu trả lời không qua bộ phân loại riêng ở backend (chính sách từ chối của upstream/model vẫn độc lập; khi stream nhận `delta.refusal` hoặc `finish_reason: "content_filter"` sẽ ngắt ngay lập tức và ánh xạ về thông báo từ chối an toàn).
 
-## Quota và retry
+Giữ xác thực, phân quyền (`owner`/`manager`/`user`), quota **2.000/ngày**, che khóa bí mật (`redactSecrets` gồm cả Discord/Telegram token và `SAFETY_API_KEY` cũ), isolation hội thoại, AutoMod và native moderation có xác nhận. Không log nội dung thô hay thực thi hành động từ output LLM.
 
-D1 batch + SQL trigger quyết định quota đồng thời, theo `(guild_id, day)`. Không dùng biến RAM/edge cache cho quota.
-Owner/manager jobs mang `exempt=1`, trigger không tăng counter. Request ID băm giúp retry không tính lại.
-Worker không nhận job mới khi DB/Queue/config không sẵn sàng. Không tự fallback inline bỏ qua quota.
-Kết quả đã qua guard được lưu trước khi giao Discord; retry giao dùng lại kết quả, không gọi lại model.
-Mỗi bước upstream thử tối đa 3 lần khi lỗi mạng/timeout, 408/429/5xx, rỗng hoặc malformed/truncated response.
-Validate status/envelope/text/finish flags, không nhờ một model khác “xác nhận”; xác nhận này không chứng minh tính đúng đắn của nội dung.
-Timeout 15 giây/attempt; backoff 250/750 ms, `Retry-After` cho 429/503 capped 5 giây. Lỗi auth/4xx khác, refusal hay verdict deny không được retry để tìm cách vượt guard.
-Hết lần thử trả lỗi đã kiểm soát. Một câu hỏi chỉ chiếm 1 quota nội bộ dù nhiều HTTP attempts; provider vẫn có thể tính phí từng attempt.
-Lease chống xử lý song song. Crash sau upstream nhưng trước ghi D1 vẫn có thể khiến upstream bị gọi lại: không cam kết exactly-once.
-Nonce theo từng chunk giảm trùng tin Gateway; followup webhook nhiều chunk vẫn có thể trùng nếu crash giữa gửi và xác nhận.
-Manager không có giới hạn ngày theo yêu cầu: tài khoản manager bị chiếm có thể gây chi phí. Thu hồi quyền trong panel ngay khi nghi ngờ.
+## Quota, SSE Streaming và Retry bền vững
 
-## Giảm tác hại
+- D1 batch + SQL trigger quyết định quota đồng thời theo `(guild_id, day)` theo giờ Việt Nam (trần 2.000 trong `migrations/0011_quota_2000_and_indexes.sql`). Không dùng biến RAM/edge cache cho quota.
+- Owner/manager jobs mang `exempt=1`, trigger không tăng counter. Request ID băm giúp retry không tính lại.
+- Worker không nhận job mới khi DB/Queue/config không sẵn sàng. Nếu `LLM_QUEUE.send` lỗi trên slash/Telegram hoặc job cạn 13 lần retry lock/claim, `budget.abandon()` đóng job sạch để không khóa chết hàng đợi FIFO.
+- Với `chat/completions`, provider bật SSE (`stream: true`), tách block code dài ra tệp đính kèm và chuyển từng đoạn đã che khóa bí mật sang Discord/Telegram mà **không giữ toàn bộ câu trả lời trong RAM**.
+- Mỗi đoạn được lưu vào ledger bền vững `ai_job_chunks(request_key, seq, ...)` (migration `0010_streaming_delivery.sql`) trước khi gửi; tin đầu (`seq = 0`) reply tin gốc (hoặc `PATCH @original`), các đoạn sau nối tiếp kèm `nonce` idempotent (`${requestKey.slice(0,21)}:${seq}`, `enforce_nonce: true`).
+- Pacing giữa các đoạn (`350ms`) và xử lý HTTP `429` theo `Retry-After` (tối đa 5 giây) để tránh rate limit.
+- Trước khi stream HTTP 200 được chấp nhận, lỗi mạng/timeout/408/429/5xx thử lại tối đa 3 lần trong cửa sổ `PROVIDER_TIMEOUT_MS = 780_000` ms (lease `AI_JOB_LEASE_MS = 870_000` ms).
+- **Không retry mù sau khi đã phát một phần**: nếu stream đứt, Worker crash hoặc lỗi gửi tin giữa chừng, retry của Queue không gọi lại LLM, không gửi trùng các `seq` đã `sent`, chỉ giao nốt các chunk `pending` và 1 thông báo dừng rõ ràng (`STREAM_INTERRUPTED_STOP`), không tính thêm quota.
 
-- HTTPS-only provider URLs, không follow redirects mang theo credential.
-- Prompt tối đa 4.000 ký tự; body ingress 32 KiB; response envelope upstream 256 KiB. Đây là giới hạn vận hành, không phải ngân sách token.
-- Không có token-saving policy hoặc token budget. Chat/Responses không gửi token cap; Messages phải có `max_tokens` theo giao thức, cấu hình `LLM_MESSAGES_MAX_TOKENS` (mặc định 16384).
-- Mỗi upstream attempt timeout 15 giây; một vòng ba bước với retry/backoff tối đa 165 giây, lease generation 240 giây. Queue concurrency 2 mỗi environment; không stream output chưa kiểm guard.
-- Disable allowed_mentions trong reply/panel; redact exact configured secrets + một số key patterns.
-- Không log raw prompt/completion, token, webhook token hay body lỗi upstream. Redaction không thay thế quản lý secrets.
-- Giữ dependency lockfile; `npm audit`, test và dry-run cả staging/production. Không dùng `npm audit fix --force` mù quáng.
+## Giới hạn tài nguyên thực tế & Phòng chống SSRF
 
-## Lưu dữ liệu
+- HTTPS-only public hostnames cho `LLM_BASE_URL` và `STAGING_WORKER_URL` (chặn `localhost`, loopback, RFC1918, link-local `169.254.*`, IPv6 `::1`/`fe80`/`fc`/`fd`), `redirect: "error"`.
+- **Vision (ảnh đầu vào)**: chỉ chấp nhận URL ảnh từ `cdn.discordapp.com`, `media.discordapp.net` hoặc `getFile` của Telegram Bot API; chỉ cho phép `image/png`, `image/jpeg`, `image/webp`, `image/gif`; tối đa 3 ảnh/request, đọc stream có trần 4 MiB/ảnh.
+- **Code-as-file**: tách block code dài (`>= 25` dòng hoặc `>= 1.200` ký tự), tối đa 5 tệp/lượt, che bí mật trước khi upload, giới hạn dung lượng theo nền tảng (Discord 10 MiB, Telegram 50 MiB).
+- Prompt tối đa 4.000 ký tự; body ingress Discord 32 KiB, Telegram 64 KiB.
+- JSON không stream tối đa 256 KiB (`MAX_RESPONSE_BYTES`).
+- SSE streaming có trần thực tế: 64 KiB/dòng (`MAX_SSE_LINE_BYTES`), 16 MiB tổng raw wire (`MAX_STREAM_WIRE_BYTES`), 60.000 ký tự xuất (`MAX_STREAM_OUTPUT_CHARS`), tối đa 35 tin/lượt (`MAX_STREAM_CHUNKS`).
+- Queue `max_concurrency = 10`, `max_retries = 12`, tối đa 3 pending jobs/phiên theo FIFO.
+- Disable `allowed_mentions` trong reply/panel; redact exact configured secrets (`LLM_API_KEY`, `SAFETY_API_KEY` cũ, `DISCORD_BOT_TOKEN`, `GATEWAY_SHARED_SECRET`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`) + token patterns.
+- Không log raw prompt/completion, token, webhook token hay body lỗi upstream. Chỉ log metadata cố định theo allowlist trong `src/failure-details.ts`.
 
-D1 job cache lưu ID băm, scope/server/day, trạng thái và **kết quả đã kiểm guard** để retry. Khi double opt-in memory được bật, bảng hội thoại riêng lưu prompt đã redaction và answer đã duyệt/gửi trong24h; không phải console/audit log, không thu chat nền.
-Queue có prompt/context và interaction token ngắn hạn: vẫn là dữ liệu nhạy cảm, cần giới hạn quyền Cloudflare.
-Cleanup job/result cũ sau khoảng 48 giờ (cron mỗi giờ; có thể chậm nếu cron lỗi). D1 backup có retention riêng của Cloudflare.
-Manager IDs được giữ tới khi revoke; audit quyền là metadata phục vụ điều tra, không lưu nội dung chat hoặc API key.
-Có `/forget`, `/memory off` và epoch để xóa/vô hiệu memory cá nhân; dashboard chỉ metadata server. Không có export raw conversation hoặc UI raw trace. Consent TTL không tự gia hạn; xem `CONVERSATIONS.md` cho giới hạn backup/in-flight/cache.
+## Lưu dữ liệu & Dọn dẹp
 
-## Triển khai
-
-Không deploy/revoke secret/register commands tự động trong lượt chỉnh mã này.
-Keys remote cũ không bị thu hồi bởi việc xoá source. Kiểm tra môi trường staging, rotate/revoke ở nhà cung cấp khi chuyển nguồn xong.
-Chỉ cấp quyền Discord tối thiểu cho chat. Nếu thêm ban/timeout/delete sau này, kiểm RBAC + role hierarchy + xác nhận + audit riêng;
-không để model “đề xuất” biến thành lệnh quản trị được thực thi trực tiếp.
-
-## Hội thoại và policy mới
-
-Migration0008–0009: draft actor+guild+revision+version, CAS và kiểm quyền manager atomic; global pause chỉ owner DM có xác nhận. Global pause chặn mọi rank và được kiểm trước từng AI fetch/retry và từng chunk giao tin. Memory user+channel+guild/DM tách biệt; history chỉ user/assistant, input guard kiểm toàn context. Tối đa3 pending jobs/phiên, FIFO, retry contention120s với12 retries, deadline giao tin60s dưới session lease240s. `/forget` không thu hồi nội dung đã rời Worker hoặc tin đã đăng Discord. Không quảng cáo exactly-once.
+- `ai_jobs` và `ai_job_chunks` lưu trạng thái giao nhận và đoạn đã che khóa bí mật để phục hồi idempotent.
+- Khi double opt-in memory bật, bảng `ai_conversation_turns` lưu lượt chat đã redact trong 24 giờ; `/forget`, `/memory off` và `budget.abandon()` xóa sạch turns và xóa trắng toàn bộ nội dung trong `ai_job_chunks` của phiên/job đó.
+- Cron hàng giờ xóa `ai_job_chunks`, `ai_jobs`, draft, button, lock và turns đã hết hạn (sau 48h cho job/chunk).

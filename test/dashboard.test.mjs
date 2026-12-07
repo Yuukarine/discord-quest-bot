@@ -42,7 +42,7 @@ describe('metadata-only native dashboard',()=>{
   const e=setup();e.LLM_API_KEY='SECRET-fixture-provider-key';e.DISCORD_BOT_TOKEN='SECRET-fixture-bot-token';
   insert(e,'333','answer');insert(e,'333','blocked',0,'completed','blocked_input');insert(e,'333','failed',0,'completed','guard_unavailable');insert(e,'333','paused',0,'completed','paused');insert(e,'333','queued',0,'queued',null);
   const r=await call(e,event('101','333'));const text=JSON.stringify(r);
-  expect(text).toContain('5 nhận; 1 chờ/xử lý; 4 đóng; 1 lỗi');expect(text).toContain('1 guard chặn; 1 dừng');expect(text).toContain('20ms');
+  expect(text).toContain('5 nhận; 1 chờ/xử lý; 4 đóng; 1 lỗi');expect(text).toContain('1 từ chối/chặn; 1 dừng');expect(text).toContain('20ms');
   for(const secret of ['PRIVATE answer fixture',e.LLM_API_KEY,e.DISCORD_BOT_TOKEN])expect(text).not.toContain(secret);
  });
  it('checks current role on every component and rejects malformed or foreign actor button IDs',async()=>{

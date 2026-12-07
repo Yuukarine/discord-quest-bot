@@ -34,10 +34,9 @@ describe('opt-in scoped conversation memory and continuation',()=>{
   expect(s.db.sqlite.prepare('SELECT * FROM ai_conversation_turns').all()).toHaveLength(0);
   expect(JSON.parse(s.deps.fetch.mock.calls.at(-1)[1].body).components).toBeUndefined();
  });
- it('remembers safe delivered turns, guards full context and uses only own user/channel/guild',async()=>{
+ it('remembers safe delivered turns and uses only own user/channel/guild',async()=>{
   const s=await setup();await s.enable();await s.ask();await s.consume(0);await s.ask('112','next');await s.consume(1);
   expect(s.deps.provider.complete.mock.calls[1][0]).toEqual({prompt:'next',history:[{role:'user',content:'hello'},{role:'assistant',content:'Safe answer.'}]});
-  expect(s.deps.guard.allows.mock.calls[2][0]).toBe(JSON.stringify({history:[{role:'user',content:'hello'},{role:'assistant',content:'Safe answer.'}],prompt:'next'}));
   for(const change of [{userId:'556'},{channelId:'445'},{guildId:'334'},{isDM:true}]){
    const binding=await s.store.binding({...s.context,...change},true);expect(binding.sessionKey).not.toBe(s.key);expect(await s.store.history(binding)).toEqual([]);
   }
@@ -80,11 +79,10 @@ describe('opt-in scoped conversation memory and continuation',()=>{
   expect(JSON.parse(s.deps.fetch.mock.calls.at(-1)[1].body).content).toBe(MEMORY_CHANGED);
   expect(await s.budget.usage('333')).toBe(1);
  });
- it('never records blocked input/output, guard error or upstream error',async()=>{
+ it('never records provider refusal or upstream error into memory',async()=>{
   const s=await setup();await s.enable();
-  for(const [i,stage] of ['input','output','guard','provider'].entries()){
-   s.deps.guard.allows.mockImplementation(async(_text,_mode,where)=>stage==='guard'?Promise.reject(Error('secret')):where!==stage);
-   s.deps.provider.complete.mockImplementation(async()=>stage==='provider'?Promise.reject(Error('secret')):'answer');
+  for(const [i,stage] of ['refusal','provider'].entries()){
+   s.deps.provider.complete.mockImplementation(async()=>Promise.reject(Error(stage==='refusal'?'LLM safety refusal':'secret')));
    await s.ask(String(120+i));await s.consume(i);
   }
   expect(s.db.sqlite.prepare('SELECT * FROM ai_conversation_turns').all()).toHaveLength(0);

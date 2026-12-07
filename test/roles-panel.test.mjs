@@ -3,7 +3,6 @@ import { userTier } from '../src/permissions';
 import { RequestBudget } from '../src/request-budget';
 import { createHandler } from '../src/index';
 import { handlePanelInteraction, panelView } from '../src/control-panel';
-import { safetyMode } from '../src/safety';
 import { handleLLMQueueMessage } from '../src/llm-queue';
 import { createChannelMessage, editWebhookResponse, sendChannelPayload } from '../src/discord-rest';
 import { signGatewayRequest } from '../src/gateway-auth';
@@ -37,29 +36,26 @@ describe('owner-appointed bot roles',()=>{
   expect(e.LLM_QUEUE.send).toHaveBeenCalledTimes(2);
   expect(e.LLM_USAGE_DB.sqlite.prepare('SELECT SUM(request_count) AS n FROM daily_ai_requests').get().n).toBe(0);
  });
- it('isolates 1000 request limits by server and exempts managers without incrementing counters',async()=>{
+ it('isolates 2000 request limits by server and exempts managers without incrementing counters',async()=>{
   const e=env(),b=new RequestBudget(e.LLM_USAGE_DB);
-  for(let i=0;i<1000;i++)expect(await b.admit(`a-${i}`,'333')).toBe('accepted');
+  for(let i=0;i<2000;i++)expect(await b.admit(`a-${i}`,'333')).toBe('accepted');
   expect(await b.admit('a-over','333')).toBe('limited');expect(await b.admit('b-first','666')).toBe('accepted');
   expect(await b.admit('manager','333',true)).toBe('accepted');expect(await b.admit('owner','333',true)).toBe('accepted');
-  expect(await b.usage('333')).toBe(1000);expect(await b.usage('666')).toBe(1);
-  expect(await b.admit('manager','333',true)).toBe('duplicate');expect(await b.usage('333')).toBe(1000);
+  expect(await b.usage('333')).toBe(2000);expect(await b.usage('666')).toBe(1);
+  expect(await b.admit('manager','333',true)).toBe('duplicate');expect(await b.usage('333')).toBe(2000);
  });
  it('enforces quota bypass at actual signed-command ingress',async()=>{
   const e=env(),b=new RequestBudget(e.LLM_USAGE_DB),h=createHandler({verify:async()=>true});await grant(e);
-  for(let i=0;i<1000;i++)await b.admit(`fill-${i}`,'333');
+  for(let i=0;i<2000;i++)await b.admit(`fill-${i}`,'333');
   for(const who of ['101','202']){const p=payload(who);p.id=who;expect(await(await h(req(p),e,ctx)).json()).toEqual({type:5});}
-  const p=payload('303');p.id='303';expect((await(await h(req(p),e,ctx)).json()).data.content).toContain('1.000');
-  expect(await b.usage('333')).toBe(1000);
+  const p=payload('303');p.id='303';expect((await(await h(req(p),e,ctx)).json()).data.content).toContain('2.000');
+  expect(await b.usage('333')).toBe(2000);
  });
  it('processes DM events without mentions but still requires mentions inside servers',async()=>{
   const dispatch=vi.fn().mockResolvedValue(undefined),g=new DiscordMessageGateway('42',dispatch);
   await g.receive({op:0,t:'MESSAGE_CREATE',s:1,d:{id:'1',content:'panel',author:{id:'101'},channel_id:'555'}});
   await g.receive({op:0,t:'MESSAGE_CREATE',s:2,d:{id:'2',content:'hello',author:{id:'101'},channel_id:'555',guild_id:'333'}});
   expect(dispatch).toHaveBeenCalledTimes(1);expect(dispatch.mock.calls[0][0]).toBe('panel');
- });
- it('keeps DM safety strict even for privileged users and relaxed guilds',()=>{
-  expect(safetyMode({RELAXED_GUILD_IDS:'333'},{guildId:'333',isDM:true})).toBe('strict');
  });
 });
 describe('native Discord owner DM panel',()=>{
@@ -174,7 +170,7 @@ describe('panel and transport bounds',()=>{
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(JSON.parse(fetcher.mock.calls[0][1].body).embeds[0].title).toContain('Control Panel');
   // "panel" inside a guild is ordinary chat, never an administrative panel.
-  expect((await send('101','333')).status).toBe(202);expect(fetcher).toHaveBeenCalledTimes(1);expect(e.LLM_QUEUE.send).toHaveBeenCalledTimes(1);
+  expect((await send('101','333')).status).toBe(202);expect(fetcher).toHaveBeenCalledTimes(2);expect(fetcher.mock.calls[1][1].method).toBe('PUT');expect(e.LLM_QUEUE.send).toHaveBeenCalledTimes(1);
  });
  it('applies finite timeouts, refuses redirects, encodes webhook tokens and suppresses mentions',async()=>{
   const f=vi.fn().mockImplementation(async()=>new Response(null,{status:200}));

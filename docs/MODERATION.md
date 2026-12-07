@@ -75,4 +75,4 @@ Chỉ thực hiện sau xác nhận vận hành của chủ bot:
 4. Thử user thường, Discord-admin chưa được cấp manager, manager không có permission guild, manager đủ quyền, bot thiếu quyền/role thấp, target sai guild/channel.
 5. Thử expiry/replay, role revocation sau preview, DB/audit errors, mocked 429/timeout. Thử rule hẹp và xác nhận tác dụng toàn guild trước khi dùng server thật.
 
-SDK Gateway không đăng ký commands hoặc cấp permission cho bot tự động. Xem [Gateway](../gateway/README.md), [control panel](CONTROL_PANEL.md), [security review](SECURITY_REVIEW.md).
+SDK Gateway không đăng ký commands hoặc cấp permission cho bot tự động. Xem [Gateway](/home/yuukari_ne/My-Project/bot-agent-main/gateway/README.md), [control panel](/home/yuukari_ne/My-Project/bot-agent-main/docs/CONTROL_PANEL.md), [security review](/home/yuukari_ne/My-Project/bot-agent-main/docs/SECURITY_REVIEW.md).

@@ -55,7 +55,7 @@ function draftView(draft: Draft) {
       description: "Bản nháp riêng · chỉ lưu khi bấm Save. Hết hạn sau 15 phút. Memory chỉ lưu khi người dùng cũng bật /memory on. Quyền bot được kiểm tra lại ở mỗi thao tác.",
       fields: [{ name: "AI", value: draft.ai_enabled ? "Bật" : "Tắt" }, { name: "Memory server (cần user opt-in)", value: draft.memory_enabled ? "Bật" : "Tắt" },
         { name: "Kênh được dùng", value: ids.join(", ") || "Mọi kênh bot có quyền truy cập" },
-        { name: "Giới hạn cố định", value: "1.000 request AI/ngày Việt Nam/server; owner/manager miễn lượt. Safety không thể tắt tại đây." }] }],
+        { name: "Giới hạn cố định", value: "2.000 request AI/ngày Việt Nam/nhóm; owner/manager miễn lượt. Không hiển thị bí mật tại đây." }] }],
     components: [row(button("Bật/tắt AI", `settings:ai:${key}`), button("Bật/tắt memory", `settings:memory:${key}`), button("Chọn kênh", `settings:channels:${key}`)),
       row(button("Save", `settings:save:${key}`, 3), button("Cancel", `settings:cancel:${key}`, 4), button("Reload", `settings:reload:${key}`))],
   };
