@@ -4,8 +4,10 @@ const WEBAPP_CSP = [
   "style-src 'unsafe-inline'",
   "connect-src 'self'",
   "img-src 'self' data:",
+  "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",
+  "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
 ].join("; ");
 
 const HTML = `<!DOCTYPE html>
@@ -286,7 +288,8 @@ const HTML = `<!DOCTYPE html>
   let toastTimer = null;
   function showToast(msg, kind = "ok") {
     const root = document.getElementById("toast-root");
-    root.innerHTML = '<div class="toast ' + kind + '">' + esc(msg) + '</div>';
+    const safeKind = kind === "err" ? "err" : "ok";
+    root.innerHTML = '<div class="toast ' + safeKind + '">' + esc(msg) + '</div>';
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { root.innerHTML = ""; }, 3200);
   }
@@ -1062,6 +1065,7 @@ export function renderTelegramWebAppResponse(): Response {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy": WEBAPP_CSP,
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
       "Cache-Control": "no-store",

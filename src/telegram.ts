@@ -622,13 +622,15 @@ export async function handleTelegramWebhook(
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
     const label = { owner: "Chủ bot", manager: "Quản trị viên", user: "Thành viên" }[tier];
-    const policy = await getExtendedAIPolicy(env.LLM_USAGE_DB, {
-      isDM,
-      guildId: isDM ? undefined : scope,
-      channelId: chatId,
-      platform: "telegram",
-    });
-    const used = isDM ? 0 : await new RequestBudget(env.LLM_USAGE_DB).usage(scope);
+    const [policy, used] = await Promise.all([
+      getExtendedAIPolicy(env.LLM_USAGE_DB, {
+        isDM,
+        guildId: isDM ? undefined : scope,
+        channelId: chatId,
+        platform: "telegram",
+      }),
+      isDM ? Promise.resolve(0) : new RequestBudget(env.LLM_USAGE_DB).usage(scope),
+    ]);
     const quotaText = isDM
       ? "Tin nhắn riêng: không tính vào giới hạn lượt hỏi nhóm."
       : `Nhóm: ${used}/${policy.dailyQuotaLimit.toLocaleString("vi-VN")} lượt hỏi AI hôm nay (làm mới 00:00 giờ Việt Nam).`;

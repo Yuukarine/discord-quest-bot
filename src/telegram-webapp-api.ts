@@ -79,17 +79,52 @@ function inferTelegramPreset(caps: Set<ManagerCapability>): ManagerPreset {
   return inferPreset(caps);
 }
 
-async function parseJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+async function readBoundedJsonBody(
+  request: Request,
+  maxBytes = 32_768,
+): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: 400 | 413 }> {
+  const contentLength = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await request.body?.cancel().catch(() => undefined);
+    return { ok: false, status: 413 };
+  }
+  const reader = request.body?.getReader();
+  let raw = "";
+  if (reader) {
+    const decoder = new TextDecoder();
+    let total = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false, status: 413 };
+        }
+        raw += decoder.decode(value, { stream: true });
+      }
+      raw += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
+  }
   try {
-    const raw = await request.text();
-    if (raw.length > 32_768) return null;
     const parsed = JSON.parse(raw || "{}");
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null;
+      ? { ok: true, data: parsed as Record<string, unknown> }
+      : { ok: false, status: 400 };
   } catch {
-    return null;
+    return { ok: false, status: 400 };
   }
+}
+
+function sanitizeBroadcastBody(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "")
+    .trim()
+    .slice(0, 1500);
 }
 
 async function recordAudit(
@@ -146,11 +181,15 @@ async function buildWebAppState(
   if (actor.owner) allowedTabs.push("settings");
   if (canViewAudit) allowedTabs.push("audit");
 
+  // Single parallel D1 wave instead of 4 sequential round-trips.
   const [
     labelsMap,
     ceilingSet,
     defaults,
     batchRes,
+    mgrRows,
+    groupsBatch,
+    auditBatch,
   ] = await Promise.all([
     loadDirectoryLabels(db, "telegram"),
     getManagerPolicyCeiling(db),
@@ -168,6 +207,57 @@ async function buildWebAppState(
          FROM ai_jobs WHERE created_at >= ? AND guild_id LIKE 'tg:%'`,
       ).bind(cutoff24h, now, cutoff48h),
     ]),
+    actor.owner
+      ? db.prepare(
+        `SELECT m.user_id, m.created_at, p.preset, p.capabilities, p.allowed_scopes, p.updated_at
+         FROM bot_managers m
+         LEFT JOIN bot_manager_profiles p ON p.user_id = m.user_id
+         WHERE m.user_id LIKE 'tg:%'
+         ORDER BY m.created_at DESC, m.user_id LIMIT 50`,
+      ).all<{
+        user_id: string;
+        created_at: number;
+        preset?: string | null;
+        capabilities?: string | null;
+        allowed_scopes?: string | null;
+        updated_at?: number | null;
+      }>()
+      : Promise.resolve(null),
+    canViewGroups
+      ? db.batch([
+        db.prepare(
+          `SELECT scope_id, ai_enabled, memory_enabled, shared_context_mode, vision_enabled, code_file_enabled, daily_quota_override, blocked
+           FROM bot_ai_settings WHERE scope_id LIKE 'tg:-%'`,
+        ),
+        db.prepare(
+          "SELECT guild_id, COUNT(*) AS jobs FROM ai_jobs WHERE created_at >= ? AND guild_id LIKE 'tg:-%' GROUP BY guild_id",
+        ).bind(cutoff48h),
+        db.prepare("SELECT guild_id, request_count FROM daily_ai_requests WHERE day = ? AND guild_id LIKE 'tg:-%'").bind(today),
+      ])
+      : Promise.resolve(null),
+    canViewAudit
+      ? db.batch([
+        db.prepare(
+          `SELECT actor_id, action, target_id, detail, created_at FROM (
+             SELECT actor_id, action, target_id, '' AS detail, created_at FROM bot_admin_audit
+             UNION ALL
+             SELECT actor_id, action, target_id, detail, created_at FROM bot_panel_audit
+             UNION ALL
+             SELECT actor_id, 'settings_v' || version AS action, scope_id AS target_id, '' AS detail, created_at FROM bot_settings_audit
+             UNION ALL
+             SELECT actor_id, action, guild_id AS target_id, status AS detail, created_at FROM bot_guild_audit
+           )
+           WHERE actor_id LIKE 'tg:%' OR target_id LIKE 'tg:%' OR target_id = 'global_telegram'
+           ORDER BY created_at DESC LIMIT 40`,
+        ),
+        db.prepare(
+          `SELECT outcome, COUNT(*) AS n
+           FROM ai_jobs
+           WHERE created_at >= ? AND guild_id LIKE 'tg:%' AND outcome IS NOT NULL AND outcome != 'answered'
+           GROUP BY outcome ORDER BY n DESC LIMIT 8`,
+        ).bind(cutoff24h),
+      ])
+      : Promise.resolve(null),
   ]);
 
   const globalRows = batchRes[0].results as Array<{ scope_id: string; ai_enabled: number }>;
@@ -195,22 +285,7 @@ async function buildWebAppState(
     updatedAt: number;
   }> = [];
 
-  if (actor.owner) {
-    const mgrRows = await db.prepare(
-      `SELECT m.user_id, m.created_at, p.preset, p.capabilities, p.allowed_scopes, p.updated_at
-       FROM bot_managers m
-       LEFT JOIN bot_manager_profiles p ON p.user_id = m.user_id
-       WHERE m.user_id LIKE 'tg:%'
-       ORDER BY m.created_at DESC, m.user_id LIMIT 50`,
-    ).all<{
-      user_id: string;
-      created_at: number;
-      preset?: string | null;
-      capabilities?: string | null;
-      allowed_scopes?: string | null;
-      updated_at?: number | null;
-    }>();
-
+  if (actor.owner && mgrRows) {
     admins = mgrRows.results.map(r => {
       const preset = (r.preset ?? "moderator") as ManagerPreset;
       const capSet = parseCapabilities(r.capabilities, preset);
@@ -262,17 +337,8 @@ async function buildWebAppState(
     canBlock: boolean;
   }> = [];
 
-  if (canViewGroups) {
-    const [cfgRes, activeRes, usageRes] = await db.batch([
-      db.prepare(
-        `SELECT scope_id, ai_enabled, memory_enabled, shared_context_mode, vision_enabled, code_file_enabled, daily_quota_override, blocked
-         FROM bot_ai_settings WHERE scope_id LIKE 'tg:-%'`,
-      ),
-      db.prepare(
-        "SELECT guild_id, COUNT(*) AS jobs FROM ai_jobs WHERE created_at >= ? AND guild_id LIKE 'tg:-%' GROUP BY guild_id",
-      ).bind(cutoff48h),
-      db.prepare("SELECT guild_id, request_count FROM daily_ai_requests WHERE day = ? AND guild_id LIKE 'tg:-%'").bind(today),
-    ]);
+  if (canViewGroups && groupsBatch) {
+    const [cfgRes, activeRes, usageRes] = groupsBatch;
 
     const cfgMap = new Map<string, {
       ai_enabled: number;
@@ -368,28 +434,8 @@ async function buildWebAppState(
   }> = [];
   let errorBreakdown24h: Array<{ outcome: string; outcomeLabel: string; count: number }> = [];
 
-  if (canViewAudit) {
-    const [auditRes, errRes] = await db.batch([
-      db.prepare(
-        `SELECT actor_id, action, target_id, detail, created_at FROM (
-           SELECT actor_id, action, target_id, '' AS detail, created_at FROM bot_admin_audit
-           UNION ALL
-           SELECT actor_id, action, target_id, detail, created_at FROM bot_panel_audit
-           UNION ALL
-           SELECT actor_id, 'settings_v' || version AS action, scope_id AS target_id, '' AS detail, created_at FROM bot_settings_audit
-           UNION ALL
-           SELECT actor_id, action, guild_id AS target_id, status AS detail, created_at FROM bot_guild_audit
-         )
-         WHERE actor_id LIKE 'tg:%' OR target_id LIKE 'tg:%' OR target_id = 'global_telegram'
-         ORDER BY created_at DESC LIMIT 40`,
-      ),
-      db.prepare(
-        `SELECT outcome, COUNT(*) AS n
-         FROM ai_jobs
-         WHERE created_at >= ? AND guild_id LIKE 'tg:%' AND outcome IS NOT NULL AND outcome != 'answered'
-         GROUP BY outcome ORDER BY n DESC LIMIT 8`,
-      ).bind(cutoff24h),
-    ]);
+  if (canViewAudit && auditBatch) {
+    const [auditRes, errRes] = auditBatch;
 
     const rawAudit = auditRes.results as Array<{
       actor_id: string;
@@ -538,10 +584,19 @@ export async function handleTelegramWebAppApi(
       return apiJson({ ok: false, error: "Phương thức không được hỗ trợ." }, 405);
     }
 
-    const body = await parseJsonBody(request);
-    if (!body) {
-      return apiJson({ ok: false, error: "Dữ liệu gửi lên không hợp lệ." }, 400);
+    const origin = request.headers.get("origin");
+    if (origin && origin !== new URL(request.url).origin) {
+      return apiJson({ ok: false, error: "Nguồn yêu cầu không hợp lệ." }, 403);
     }
+
+    const parsed = await readBoundedJsonBody(request, 32_768);
+    if (!parsed.ok) {
+      return apiJson(
+        { ok: false, error: parsed.status === 413 ? "Dữ liệu gửi lên vượt giới hạn cho phép." : "Dữ liệu gửi lên không hợp lệ." },
+        parsed.status,
+      );
+    }
+    const body = parsed.data;
 
     // --- 1. Grant Telegram Admin (Owner only) ---
     if (path === "/telegram/app/api/admins/grant") {
@@ -598,7 +653,7 @@ export async function handleTelegramWebAppApi(
     if (path === "/telegram/app/api/admins/update") {
       if (!owner) return apiJson({ ok: false, error: "Chỉ Chủ bot mới được chỉnh quyền quản trị viên." }, 403);
       const targetId = String(body.targetId ?? "").trim();
-      if (!TG_MANAGER_KEY_RE.test(targetId)) {
+      if (!TG_MANAGER_KEY_RE.test(targetId) || telegramOwnerIds(env).has(targetId.slice(3))) {
         return apiJson({ ok: false, error: "Chỉ chỉnh được quản trị viên thuộc Telegram." }, 400);
       }
       const existing = await getManagerProfile(db, targetId);
@@ -649,7 +704,7 @@ export async function handleTelegramWebAppApi(
     if (path === "/telegram/app/api/admins/revoke") {
       if (!owner) return apiJson({ ok: false, error: "Chỉ Chủ bot mới được gỡ quản trị viên." }, 403);
       const targetId = String(body.targetId ?? "").trim();
-      if (!TG_MANAGER_KEY_RE.test(targetId)) {
+      if (!TG_MANAGER_KEY_RE.test(targetId) || telegramOwnerIds(env).has(targetId.slice(3))) {
         return apiJson({ ok: false, error: "ID quản trị viên Telegram không hợp lệ." }, 400);
       }
       await db.batch([
@@ -847,7 +902,7 @@ export async function handleTelegramWebAppApi(
         ? body.style
         : "info") as AnnouncementStyle;
       const title = cleanLabelText(body.title, 120);
-      const content = typeof body.body === "string" ? body.body.trim().slice(0, 1500) : "";
+      const content = sanitizeBroadcastBody(body.body);
       if (!content) return apiJson({ ok: false, error: "Vui lòng nhập nội dung thông báo." }, 400);
 
       let targets: string[] = [];
@@ -890,12 +945,15 @@ export async function handleTelegramWebAppApi(
 
       let sent = 0;
       let failed = 0;
-      for (const scopeId of targets) {
-        try {
-          await sendTelegramChunk(scopeId.slice(3), fullMessage, env.TELEGRAM_BOT_TOKEN, fetcher, { seq: 0 });
-          sent += 1;
-        } catch {
-          failed += 1;
+      const BROADCAST_CONCURRENCY = 4;
+      for (let i = 0; i < targets.length; i += BROADCAST_CONCURRENCY) {
+        const slice = targets.slice(i, i + BROADCAST_CONCURRENCY);
+        const results = await Promise.allSettled(
+          slice.map(scopeId => sendTelegramChunk(scopeId.slice(3), fullMessage, env.TELEGRAM_BOT_TOKEN, fetcher, { seq: 0 })),
+        );
+        for (const r of results) {
+          if (r.status === "fulfilled") sent += 1;
+          else failed += 1;
         }
       }
 

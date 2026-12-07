@@ -12,7 +12,7 @@ export type TelegramInitDataResult =
   | { ok: true; user: TelegramWebAppUser }
   | { ok: false; error: string };
 
-const DEFAULT_MAX_AGE_SECONDS = 24 * 60 * 60;
+const DEFAULT_MAX_AGE_SECONDS = 2 * 60 * 60;
 const MAX_CLOCK_SKEW_SECONDS = 300;
 
 function toHex(buf: ArrayBuffer): string {
@@ -65,6 +65,10 @@ export async function verifyTelegramInitData(
     return { ok: false, error: "Dữ liệu xác thực Telegram không hợp lệ." };
   }
 
+  if (params.getAll("hash").length !== 1 || params.getAll("auth_date").length !== 1 || params.getAll("user").length !== 1) {
+    return { ok: false, error: "Dữ liệu xác thực Telegram không hợp lệ." };
+  }
+
   const hash = (params.get("hash") ?? "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(hash)) {
     return { ok: false, error: "Chữ ký xác thực Telegram không hợp lệ." };
@@ -95,11 +99,14 @@ export async function verifyTelegramInitData(
 
   const rawUser = params.get("user");
   if (!rawUser) return { ok: false, error: "Không đọc được thông tin tài khoản Telegram." };
-  let parsedUser: { id?: unknown; first_name?: unknown; last_name?: unknown; username?: unknown };
+  let parsedUser: { id?: unknown; is_bot?: unknown; first_name?: unknown; last_name?: unknown; username?: unknown };
   try {
-    parsedUser = JSON.parse(rawUser) as { id?: unknown; first_name?: unknown; last_name?: unknown; username?: unknown };
+    parsedUser = JSON.parse(rawUser) as { id?: unknown; is_bot?: unknown; first_name?: unknown; last_name?: unknown; username?: unknown };
   } catch {
     return { ok: false, error: "Thông tin tài khoản Telegram bị lỗi." };
+  }
+  if (parsedUser.is_bot === true) {
+    return { ok: false, error: "Tài khoản bot không được phép truy cập bảng quản lý." };
   }
   const userId = typeof parsedUser.id === "number" && Number.isInteger(parsedUser.id) && parsedUser.id > 0
     ? String(parsedUser.id)

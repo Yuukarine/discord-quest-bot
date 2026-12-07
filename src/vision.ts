@@ -1,5 +1,6 @@
 export const MAX_IMAGES_PER_REQUEST = 3;
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MiB per image (safe for Worker RAM + LLM API)
+export const MAX_TOTAL_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MiB cumulative cap per request
 const IMAGE_FETCH_TIMEOUT_MS = 15_000;
 
 export const ALLOWED_IMAGE_MIMES = new Set([
@@ -31,6 +32,29 @@ export function normalizeImageMime(value: unknown): string | null {
   const base = value.split(";")[0].trim().toLowerCase();
   if (base === "image/jpg") return "image/jpeg";
   return ALLOWED_IMAGE_MIMES.has(base) ? base : null;
+}
+
+/** Verifies actual binary magic bytes so spoofed HTML/SVG/text cannot masquerade as an image. */
+export function detectImageMagicMime(bytes: Uint8Array): string | null {
+  if (bytes.byteLength >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+    return "image/png";
+  }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (bytes.byteLength >= 6
+    && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+    && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) {
+    return "image/gif";
+  }
+  if (bytes.byteLength >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+    return "image/webp";
+  }
+  return null;
 }
 
 export function isAllowedDiscordImageUrl(value: unknown): value is string {
@@ -126,7 +150,7 @@ async function resolveTelegramImageUrl(
 
 /**
  * Downloads validated Discord CDN or Telegram Bot API images with strict SSRF,
- * MIME, count, and byte-size limits, returning base64 data URLs for multimodal LLM requests.
+ * MIME, magic-byte signature, count, and cumulative byte-size limits.
  */
 export async function fetchValidatedImages(
   refs: ImageAttachmentRef[] | undefined,
@@ -135,8 +159,12 @@ export async function fetchValidatedImages(
   if (!refs?.length) return [];
   const fetcher = options.fetcher ?? fetch;
   const resolved: ResolvedImage[] = [];
+  let cumulativeBytes = 0;
 
   for (const ref of refs.slice(0, MAX_IMAGES_PER_REQUEST)) {
+    const remainingBudget = MAX_TOTAL_IMAGE_BYTES - cumulativeBytes;
+    if (remainingBudget <= 0) break;
+
     let targetUrl: string;
     if (ref.url) {
       if (!isAllowedDiscordImageUrl(ref.url)) continue;
@@ -153,15 +181,20 @@ export async function fetchValidatedImages(
       signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
     });
     if (!response.ok) throw new Error(`Image fetch HTTP ${response.status}`);
-    const responseMime = normalizeImageMime(response.headers.get("Content-Type")) ?? normalizeImageMime(ref.mimeType);
-    if (!responseMime) {
+    const declaredMime = normalizeImageMime(response.headers.get("Content-Type")) ?? normalizeImageMime(ref.mimeType);
+    if (!declaredMime) {
       await response.body?.cancel().catch(() => undefined);
       throw new Error("Unsupported image MIME type");
     }
-    const bytes = await readBoundedBytes(response, MAX_IMAGE_BYTES);
+    const bytes = await readBoundedBytes(response, Math.min(MAX_IMAGE_BYTES, remainingBudget));
+    const magicMime = detectImageMagicMime(bytes);
+    if (!magicMime) {
+      throw new Error("Invalid image magic signature");
+    }
+    cumulativeBytes += bytes.byteLength;
     resolved.push({
-      dataUrl: `data:${responseMime};base64,${bytesToBase64(bytes)}`,
-      mimeType: responseMime,
+      dataUrl: `data:${magicMime};base64,${bytesToBase64(bytes)}`,
+      mimeType: magicMime,
       byteLength: bytes.byteLength,
     });
   }

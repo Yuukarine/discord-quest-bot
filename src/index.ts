@@ -2,7 +2,7 @@ import { Conversations, handleConversationInteraction } from "./conversations";
 import { getExtendedAIPolicy, handleSettingsInteraction } from "./bot-settings";
 import { handleDashboardInteraction } from "./dashboard";
 import { hashGatewayMessageId, validGatewaySecret, verifyGatewayRequest, GATEWAY_SIGNATURE_HEADER, GATEWAY_TIMESTAMP_HEADER } from "./gateway-auth";
-import { addMessageReaction, createChannelMessage, editWebhookPayload, removeMessageReaction, sendChannelPayload } from "./discord-rest";
+import { addMessageReaction, createChannelMessage, editWebhookPayload, sendChannelPayload } from "./discord-rest";
 import { handleLLMQueueMessage, type Env, type LLMQueueMessage } from "./llm-queue";
 import { RequestBudget } from "./request-budget";
 import { APIProvider } from "./api-provider";
@@ -16,7 +16,14 @@ import { renderTelegramWebAppResponse } from "./telegram-webapp-ui";
 import { sanitizeDiscordImageRefs } from "./vision";
 
 export type { Env } from "./llm-queue";
-const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Cache-Control": "no-store",
+} as const;
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+  status,
+  headers: { "Content-Type": "application/json", ...SECURITY_HEADERS },
+});
 const reply = (content: string) => json({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } });
 const snowflake = (x: unknown): x is string => typeof x === "string" && /^\d{1,20}$/.test(x);
 const limitedMessage = (limit: number) =>
@@ -240,10 +247,15 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
       if (name === "status" && tier === "user") return reply("/status chỉ dành cho chủ bot và người quản lí bot.");
       const label = { owner: "Chủ bot", manager: "Người quản lí", user: "Người dùng" }[tier];
       try {
-        const policy = isDM ? null : await getExtendedAIPolicy(env.LLM_USAGE_DB, { guildId, isDM: false });
+        const [policy, used] = isDM
+          ? [null, 0]
+          : await Promise.all([
+            getExtendedAIPolicy(env.LLM_USAGE_DB, { guildId, isDM: false }),
+            new RequestBudget(env.LLM_USAGE_DB).usage(guildId),
+          ]);
         const limitLabel = (policy?.dailyQuotaLimit ?? 2000).toLocaleString("vi-VN");
         const quota = isDM ? "DM riêng: không tính quota server."
-          : `Server: ${await new RequestBudget(env.LLM_USAGE_DB).usage(guildId)}/${limitLabel} request AI hôm nay (00:00 giờ Việt Nam).`;
+          : `Server: ${used}/${limitLabel} request AI hôm nay (00:00 giờ Việt Nam).`;
         return reply(`${label}. ${quota} ${tier === "user" ? "Request của bạn tính vào quota server." : "Bạn được miễn quota, không trừ lượt server."}${name === "status" ? ` AI: ${configurationReady(env) ? "đủ cấu hình" : "chưa đủ cấu hình"}; Delta Force: dormant.` : ""}`);
       } catch { return reply("Chưa đọc được quota server. Thử lại sau nhé."); }
     }
@@ -350,17 +362,15 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
           ...(conversation?.rootMessageId ? { rootMessageId: conversation.rootMessageId } : {}),
           ...(images.length ? { images } : {}),
         };
-        if (gateway) await addMessageReaction(channelId, id, "⏳", env.DISCORD_BOT_TOKEN, fetcher);
         try {
           await env.LLM_QUEUE!.send(job);
         } catch (error) {
-          if (gateway) {
-            await removeMessageReaction(channelId, id, "⏳", env.DISCORD_BOT_TOKEN, fetcher);
-          } else {
+          if (!gateway) {
             await budget.abandon(requestKey).catch(() => undefined);
           }
           throw error;
         }
+        if (gateway) await addMessageReaction(channelId, id, "⏳", env.DISCORD_BOT_TOKEN, fetcher);
       }
       return gateway ? new Response(null, { status: admission === "duplicate" ? 409 : 202 }) : json({ type: 5 });
     } catch { return gateway ? new Response("Retry later", { status: 503 }) : reply("Chưa thể nhận yêu cầu lúc này. Thử lại sau nhé."); }
@@ -374,6 +384,7 @@ export default {
   scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): void {
     const now = Date.now();
     const cutoff = now - 48 * 60 * 60 * 1000;
+    const auditCutoff = now - 90 * 24 * 60 * 60 * 1000;
     ctx.waitUntil(env.LLM_USAGE_DB.batch([
       env.LLM_USAGE_DB.prepare("DELETE FROM ai_job_chunks WHERE request_key IN (SELECT request_key FROM ai_jobs WHERE created_at < ?)").bind(cutoff),
       env.LLM_USAGE_DB.prepare("DELETE FROM ai_jobs WHERE created_at < ?").bind(cutoff),
@@ -386,6 +397,10 @@ export default {
       env.LLM_USAGE_DB.prepare("DELETE FROM ai_conversation_buttons WHERE expires_at <= ?").bind(now),
       env.LLM_USAGE_DB.prepare("DELETE FROM ai_conversation_locks WHERE lease_until < ?").bind(now),
       env.LLM_USAGE_DB.prepare("DELETE FROM ai_message_topics WHERE created_at < ?").bind(cutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_panel_audit WHERE created_at < ?").bind(auditCutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_admin_audit WHERE created_at < ?").bind(auditCutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_settings_audit WHERE created_at < ?").bind(auditCutoff),
+      env.LLM_USAGE_DB.prepare("DELETE FROM bot_guild_audit WHERE created_at < ?").bind(auditCutoff),
     ]).then(() => undefined));
   },
 };
