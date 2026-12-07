@@ -3,12 +3,13 @@ import { PLATFORM_MAX_FILE_BYTES, type CodeAttachment } from "./code-attachments
 import { Conversations, conversationKey } from "./conversations";
 import { hashGatewayMessageId } from "./gateway-auth";
 import type { Env, LLMQueueMessage } from "./llm-queue";
+import type { UserTier } from "./permissions";
+import { RequestBudget } from "./request-budget";
 import {
-  effectiveManagerCapabilities,
-  MANAGER_CAPABILITIES,
-  type UserTier,
-} from "./permissions";
-import { DAILY_REQUEST_LIMIT, RequestBudget } from "./request-budget";
+  handleTgExtendedCallback,
+  handleTgExtendedCommand,
+  renderOrEditTelegram,
+} from "./telegram-panel";
 import type { ImageAttachmentRef } from "./vision";
 
 const MAX_RATE_LIMIT_RETRIES = 2;
@@ -178,12 +179,12 @@ interface TelegramUpdate {
     text?: string;
     caption?: string;
     photo?: Array<{ file_id?: string; file_size?: number }>;
-    reply_to_message?: { message_id?: number; from?: { is_bot?: boolean; username?: string } };
+    reply_to_message?: { message_id?: number; from?: { id?: number; is_bot?: boolean; username?: string } };
   };
   callback_query?: {
     id?: string;
     from?: { id?: number; is_bot?: boolean };
-    message?: { chat?: { id?: number; type?: string } };
+    message?: { message_id?: number; chat?: { id?: number; type?: string } };
     data?: string;
   };
 }
@@ -231,38 +232,22 @@ function telegramSpeakerName(from?: NonNullable<TelegramUpdate["message"]>["from
   return safe || undefined;
 }
 
-async function telegramPanelText(db: D1Database): Promise<string> {
-  const rows = await db.prepare(
-    `SELECT m.user_id, p.preset, p.allowed_scopes
-     FROM bot_managers m
-     LEFT JOIN bot_manager_profiles p ON p.user_id = m.user_id
-     WHERE m.user_id LIKE 'tg:%'
-     ORDER BY m.created_at DESC LIMIT 25`,
-  ).all<{ user_id: string; preset?: string | null; allowed_scopes?: string | null }>();
-  const list = rows.results.map(r => {
-    const scopeSummary = !r.allowed_scopes || r.allowed_scopes === "*" ? "Mọi nhóm" : "Giới hạn phạm vi";
-    return `• ${r.user_id.slice(3)} (${r.preset ?? "moderator"} · ${scopeSummary})`;
-  }).join("\n") || "Chưa cấp quyền quản lí Telegram cho ai.";
-  return `Yuuka · Control Panel (Telegram Owner DM)\nNgười quản lí:\n${list}\n\nQuota mặc định nhóm: ${DAILY_REQUEST_LIMIT.toLocaleString("vi-VN")} request AI/ngày (00:00 Việt Nam). Owner/manager miễn quota.\nDùng /grant <user_id> hoặc /revoke <user_id> trong DM này để mở nút xác nhận. Chỉnh chi tiết 12 quyền trong Discord Owner DM (/panel).`;
-}
-
-async function telegramManagerPanelText(db: D1Database, userId: string): Promise<string> {
-  const info = await effectiveManagerCapabilities(db, tgManagerKey(userId));
-  if (!info) return "Bạn chưa được chủ bot cấp quyền quản lí Telegram.";
-  const scopes = info.profile.allowedScopes === "*" ? "Mọi nhóm được phép" : info.profile.allowedScopes.join(", ");
-  return `Yuuka · Manager Panel (Telegram DM)\nPreset: ${info.profile.preset}\nQuyền hiệu lực: ${info.effective.size}/${MANAGER_CAPABILITIES.length}\nPhạm vi nhóm: ${scopes}\nLưu ý: chỉ chủ bot mới được cấp/thu hồi Manager hoặc mở lại AI toàn cục.`;
-}
-
 export const TELEGRAM_COMMANDS = [
   { command: "start", description: "Bắt đầu & hướng dẫn dùng Yuuka AI" },
   { command: "help", description: "Xem danh sách lệnh & cách dùng" },
   { command: "ask", description: "Hỏi Yuuka AI (dùng trong nhóm)" },
+  { command: "settings", description: "Cấu hình AI/Memory/Shared/Vision/File (nhóm)" },
+  { command: "dashboard", description: "Thống kê vận hành 48h không chứa nội dung chat" },
   { command: "memory", description: "Bật/tắt/xem memory 24h (on/off/status)" },
   { command: "forget", description: "Xóa memory & bắt đầu cuộc trò chuyện mới" },
   { command: "quota", description: "Xem quota AI hôm nay của nhóm" },
   { command: "profile", description: "Xem cấp quyền bot của bạn" },
   { command: "status", description: "Trạng thái bot (Chủ bot / Quản lí)" },
-  { command: "panel", description: "Control Panel trong DM (Chủ bot / Quản lí)" },
+  { command: "panel", description: "Control Panel 7 Tab trong DM (Chủ bot)" },
+  { command: "admin_panel", description: "Panel Manager theo quyền được cấp (DM)" },
+  { command: "ai_control", description: "Tạm dừng / bật lại AI toàn hệ thống (DM)" },
+  { command: "clean", description: "Dọn tin nhắn gần đây của chính bot (nhóm)" },
+  { command: "moderate", description: "Quản trị nhóm có xác nhận (mute/kick/ban/delete)" },
   { command: "ping", description: "Kiểm tra bot phản hồi" },
 ] as const;
 
@@ -293,15 +278,18 @@ export async function handleTelegramSetup(
   };
   try {
     await tgJson("setMyDescription", {
-      description: "Yuuka AI · Trợ lý hỏi đáp thông minh, đọc hình ảnh, tự tách code dài thành file đính kèm và hỗ trợ ngữ cảnh Reply/Forum Topic. DM chỉ dành cho Chủ bot & Người quản lí được cấp quyền.",
+      description: "Yuuka AI · Trợ lý hỏi đáp thông minh, đọc hình ảnh, tự tách code dài thành file đính kèm, đồng bộ ngữ cảnh Reply/Forum Topic và Panel quản trị đầy đủ như Discord.",
     });
     await tgJson("setMyShortDescription", {
-      short_description: "Trợ lý Yuuka AI · Hỏi đáp, đọc ảnh, gửi file code, ngữ cảnh thông minh.",
+      short_description: "Trợ lý Yuuka AI · Hỏi đáp, đọc ảnh, file code, ngữ cảnh nhóm & Control Panel 7 Tab.",
     });
-    const groupCommands = TELEGRAM_COMMANDS.filter(c => c.command !== "panel");
+    const dmOnly = new Set(["panel", "admin_panel", "ai_control"]);
+    const groupOnly = new Set(["settings", "clean", "moderate", "ask"]);
+    const groupCommands = TELEGRAM_COMMANDS.filter(c => !dmOnly.has(c.command));
+    const privateCommands = TELEGRAM_COMMANDS.filter(c => !groupOnly.has(c.command));
     await tgJson("setMyCommands", { commands: TELEGRAM_COMMANDS });
     await tgJson("setMyCommands", { commands: groupCommands, scope: { type: "all_group_chats" } });
-    await tgJson("setMyCommands", { commands: TELEGRAM_COMMANDS, scope: { type: "all_private_chats" } });
+    await tgJson("setMyCommands", { commands: privateCommands, scope: { type: "all_private_chats" } });
     await tgJson("setWebhook", {
       url: webhookUrl,
       secret_token: env.TELEGRAM_WEBHOOK_SECRET,
@@ -366,20 +354,46 @@ export async function handleTelegramWebhook(
     });
   };
 
-  // Owner DM inline button confirmation for manager grant/revoke.
+  // Inline keyboard callbacks (both legacy tgpanel:* and full interactive Discord-parity panels).
   if (update.callback_query?.from?.id && update.callback_query.message?.chat?.id) {
     const cb = update.callback_query;
     const actorId = String(cb.from!.id);
     const chatId = String(cb.message!.chat!.id);
     const isDM = cb.message!.chat!.type === "private";
+    const cbData = typeof cb.data === "string" ? cb.data : "";
     const answerCb = async (text: string) => {
       await telegramCall(env.TELEGRAM_BOT_TOKEN!, "answerCallbackQuery", JSON.stringify({ callback_query_id: cb.id, text }), fetcher).catch(() => undefined);
     };
+
+    if (!cbData.startsWith("tgpanel:")) {
+      try {
+        const view = await handleTgExtendedCallback(cbData, {
+          env,
+          actorId,
+          chatId,
+          messageId: cb.message?.message_id,
+          isDM,
+          fetcher,
+          answerCb,
+        });
+        if (view) {
+          await renderOrEditTelegram(env.TELEGRAM_BOT_TOKEN!, chatId, view, fetcher, {
+            editMessageId: cb.message?.message_id,
+          });
+        } else {
+          await answerCb("Thao tác không hợp lệ hoặc đã hết hạn.");
+        }
+      } catch {
+        await answerCb("Lỗi xử lý panel. Thử mở lại lệnh.");
+      }
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+    }
+
     if (!isDM || !telegramOwnerIds(env).has(actorId)) {
       await answerCb("Chỉ chủ bot mới được xác nhận trong DM.");
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
-    const match = typeof cb.data === "string" ? cb.data.match(/^tgpanel:(confirm|cancel):([0-9a-f]{32})$/) : null;
+    const match = cbData.match(/^tgpanel:(confirm|cancel):([0-9a-f]{32})$/);
     if (!match) {
       await answerCb("Thao tác không hợp lệ.");
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
@@ -447,6 +461,7 @@ export async function handleTelegramWebhook(
   const cmdMatch = rawText.match(/^\/([a-z0-9_-]+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/i);
   const command = cmdMatch?.[1]?.toLowerCase();
   const commandArg = (cmdMatch?.[2] ?? "").trim();
+  const scope = isDM ? `tg:dm:${userId}` : `tg:${chatId}`;
 
   if (command === "ping") {
     await replyText(chatId, "Pong!", messageId, undefined, threadId);
@@ -456,7 +471,7 @@ export async function handleTelegramWebhook(
   if (command === "start" || command === "help") {
     const botTag = env.TELEGRAM_BOT_USERNAME ? `@${env.TELEGRAM_BOT_USERNAME.replace(/^@/, "")}` : "@bot";
     const lines = [
-      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · đọc ảnh · gửi file code).",
+      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · đọc ảnh · gửi file code · ngữ cảnh đa người dùng).",
       "",
       isDM
         ? "• Trong DM này, bạn nhắn trực tiếp câu hỏi hoặc gửi ảnh kèm câu hỏi."
@@ -468,28 +483,41 @@ export async function handleTelegramWebhook(
       "• /ping — Kiểm tra phản hồi nhanh.",
     ];
     if (tier !== "user") {
-      lines.push("• /status — Trạng thái cấu hình bot (Chủ bot / Quản lí).");
+      lines.push("", "Lệnh quản trị (Chủ bot / Quản lí theo phân quyền):");
       if (isDM) {
-        lines.push("• /panel — Mở Control Panel (Owner có /grant <id>, /revoke <id>).");
+        lines.push("• /panel — Control Panel 7 Tab (Owner) · /admin_panel — Panel Manager");
+        lines.push("• /ai_control — Tạm dừng/bật lại AI toàn bot");
+        lines.push("• /dashboard — Thống kê 48h toàn hệ thống");
+        lines.push("• /grant <id> · /revoke <id> · /setscope · /setquota · /broadcast");
+      } else {
+        lines.push("• /settings — Cấu hình AI, Memory, Ngữ cảnh chung, Vision, File Code");
+        lines.push("• /dashboard — Thống kê 48h của nhóm");
+        lines.push("• /clean [1..50] — Dọn tin nhắn gần đây của chính bot");
+        lines.push("• /moderate <mute|unmute|kick|ban|delete> — Quản trị nhóm có xác nhận");
       }
+      lines.push("• /status — Trạng thái cấu hình bot");
     }
     await replyText(chatId, lines.join("\n"), messageId, undefined, threadId);
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
-  if ((command === "panel" || command === "admin-panel") && isDM) {
-    if (tier === "owner" && command === "panel") {
-      await replyText(chatId, await telegramPanelText(env.LLM_USAGE_DB), messageId);
-    } else if (tier === "manager" || (tier === "owner" && command === "admin-panel")) {
-      await replyText(
-        chatId,
-        tier === "owner" ? await telegramPanelText(env.LLM_USAGE_DB) : await telegramManagerPanelText(env.LLM_USAGE_DB, userId),
-        messageId,
-      );
-    } else {
-      await replyText(chatId, "Chỉ chủ bot mới được mở panel quản lí.", messageId);
+  if (command) {
+    const extendedView = await handleTgExtendedCommand(command, commandArg, {
+      env,
+      userId,
+      chatId,
+      scope,
+      isDM,
+      replyMsg: msg.reply_to_message,
+      fetcher,
+    });
+    if (extendedView) {
+      await renderOrEditTelegram(env.TELEGRAM_BOT_TOKEN!, chatId, extendedView, fetcher, {
+        replyToMessageId: messageId,
+        threadId,
+      });
+      return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
     }
-    return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
   if ((command === "grant" || command === "revoke") && isDM) {
@@ -519,7 +547,6 @@ export async function handleTelegramWebhook(
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
-  const scope = isDM ? `tg:dm:${userId}` : `tg:${chatId}`;
   const personalKey = await conversationKey({
     platform: "telegram",
     guildId: isDM ? undefined : scope,

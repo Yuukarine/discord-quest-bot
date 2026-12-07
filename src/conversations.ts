@@ -264,6 +264,20 @@ export class Conversations {
       { type: 2, style: 2, label: "Cuộc trò chuyện mới", custom_id: `chat:forget:${key}` },
     ] }];
   }
+
+  async telegramControls(binding: ConversationBinding, now = Date.now()): Promise<Record<string, unknown> | undefined> {
+    if (binding.epoch === null) return undefined;
+    const s = await this.state(binding.sessionKey, now);
+    if (s?.enabled !== 1 || s.epoch !== binding.epoch) return undefined;
+    const key = nonce();
+    await this.db.prepare("INSERT INTO ai_conversation_buttons(nonce, kind, session_key, epoch, expires_at) VALUES (?, 'button', ?, ?, ?)")
+      .bind(key, binding.sessionKey, binding.epoch, Math.min(now + BUTTON_TTL_MS, s.expires_at)).run();
+    return {
+      inline_keyboard: [[
+        { text: "🆕 Cuộc trò chuyện mới", callback_data: `tgchat:f:${key}` },
+      ]],
+    };
+  }
 }
 
 interface ConversationInteraction {

@@ -133,6 +133,7 @@ async function sendSingleChunk(
   deadline: number,
   wait: (ms: number) => Promise<void>,
   attachments?: CodeAttachment[],
+  telegramReplyMarkup?: Record<string, unknown>,
 ): Promise<{ discordMessageId?: string }> {
   if (jobPlatform(job) === "telegram") {
     if (!job.channelId) throw new Error("Missing Telegram chat target");
@@ -141,6 +142,7 @@ async function sendSingleChunk(
       replyToMessageId: job.messageId,
       threadId: job.threadId,
       attachments,
+      replyMarkup: telegramReplyMarkup,
       deadline,
       wait,
     });
@@ -394,6 +396,7 @@ export async function handleLLMQueueMessage(
                 components?: Array<Record<string, unknown>>,
                 attachments?: CodeAttachment[],
                 indexTopic = seq === 0,
+                telegramReplyMarkup?: Record<string, unknown>,
               ): Promise<boolean> => {
                 if (sentCount > 0 && chunkDelayMs > 0) {
                   const elapsed = Date.now() - lastSendAt;
@@ -410,6 +413,7 @@ export async function handleLLMQueueMessage(
                     Date.now() + DELIVERY_DEADLINE_MS,
                     wait,
                     attachments,
+                    telegramReplyMarkup,
                   );
                   await budget.markChunkSent(
                     job.requestKey,
@@ -545,11 +549,13 @@ export async function handleLLMQueueMessage(
                     await budget.clearPendingChunks(job.requestKey);
                     await budget.generated(job.requestKey, content, outcome, "idle");
                   } else {
-                    const livePolicy = persistedFinals.length > 0 && platform === "discord"
+                    const livePolicy = persistedFinals.length > 0
                       ? await getAIPolicy(env.LLM_USAGE_DB, policyCtx)
                       : null;
                     const finalComponents = binding && livePolicy?.memoryEnabled && platform === "discord"
                       ? await conversations.controls(binding) : [];
+                    const finalTelegramMarkup = binding && livePolicy?.memoryEnabled && platform === "telegram"
+                      ? await conversations.telegramControls(binding) : undefined;
                     for (let i = 0; i < persistedFinals.length; i += 1) {
                       const item = persistedFinals[i];
                       const isLast = i === persistedFinals.length - 1;
@@ -559,6 +565,7 @@ export async function handleLLMQueueMessage(
                         isLast && finalComponents.length ? finalComponents : undefined,
                         isLast && finalAttachments.length ? finalAttachments : undefined,
                         item.seq === 0 || isLast,
+                        isLast ? finalTelegramMarkup : undefined,
                       );
                       if (!ok) break;
                     }
@@ -793,8 +800,10 @@ export async function handleLLMQueueMessage(
         continue;
       }
 
-      const attachControls = platform === "discord" && binding && policy.memoryEnabled && outcome === "answered" && streamState !== "stream_interrupted";
-      const components = attachControls ? await conversations.controls(binding) : [];
+      const attachDiscordControls = platform === "discord" && binding && policy.memoryEnabled && outcome === "answered" && streamState !== "stream_interrupted";
+      const attachTelegramControls = platform === "telegram" && binding && policy.memoryEnabled && outcome === "answered" && streamState !== "stream_interrupted";
+      const components = attachDiscordControls ? await conversations.controls(binding) : [];
+      const telegramReplyMarkup = attachTelegramControls ? await conversations.telegramControls(binding) : undefined;
       const deliveryFetch = makeDeliveryFetch(env, conversations, job, binding, outcome, fetcher);
       const deadline = Date.now() + DELIVERY_DEADLINE_MS;
 
@@ -813,6 +822,7 @@ export async function handleLLMQueueMessage(
             deadline,
             wait,
             isLast && pendingAttachments.length ? pendingAttachments : undefined,
+            isLast ? telegramReplyMarkup : undefined,
           );
           await budget.markChunkSent(
             job.requestKey,
