@@ -170,6 +170,35 @@ export async function sendTelegramChunk(
   return { messageId: lastMessageId };
 }
 
+/** Official Telegram Bot API standard emoji for "processing" (⏳ is rejected by Telegram REACTION_INVALID). */
+export const TELEGRAM_PROGRESS_REACTION = "👀";
+
+export async function setTelegramReaction(
+  chatId: string,
+  messageId: string,
+  emoji: string | null,
+  token: string | undefined,
+  fetcher: typeof fetch,
+): Promise<void> {
+  if (!token || !tgId(chatId) || !/^\d{1,20}$/.test(messageId)) return;
+  try {
+    const res = await fetcher(`${TELEGRAM_API_BASE}/bot${token}/setMessageReaction`, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        message_id: Number(messageId),
+        reaction: emoji ? [{ type: "emoji", emoji }] : [],
+      }),
+    });
+    await res.body?.cancel().catch(() => undefined);
+  } catch {
+    // Best-effort visual progress indicator; never block or fail AI responses.
+  }
+}
+
 interface TelegramUpdate {
   update_id?: number;
   message?: {
@@ -724,16 +753,19 @@ export async function handleTelegramWebhook(
     };
     try {
       await env.LLM_QUEUE.send(job);
-      await telegramCall(
-        env.TELEGRAM_BOT_TOKEN,
-        "sendChatAction",
-        JSON.stringify({
-          chat_id: chatId,
-          action: "typing",
-          ...(threadId && /^\d{1,20}$/.test(threadId) ? { message_thread_id: Number(threadId) } : {}),
-        }),
-        fetcher,
-      ).catch(() => undefined);
+      await Promise.allSettled([
+        telegramCall(
+          env.TELEGRAM_BOT_TOKEN,
+          "sendChatAction",
+          JSON.stringify({
+            chat_id: chatId,
+            action: "typing",
+            ...(threadId && /^\d{1,20}$/.test(threadId) ? { message_thread_id: Number(threadId) } : {}),
+          }),
+          fetcher,
+        ),
+        setTelegramReaction(chatId, messageId, TELEGRAM_PROGRESS_REACTION, env.TELEGRAM_BOT_TOKEN, fetcher),
+      ]);
     } catch {
       await budget.abandon(requestKey);
       return new Response("Queue unavailable", { status: 503 });

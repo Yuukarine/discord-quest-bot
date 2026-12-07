@@ -20,7 +20,7 @@ import {
   type StreamChunkerOptions,
 } from "./stream-chunker";
 import { userTier, type PermissionConfig } from "./permissions";
-import { sendTelegramChunk, telegramUserTier, type TelegramConfig } from "./telegram";
+import { sendTelegramChunk, setTelegramReaction, telegramUserTier, type TelegramConfig } from "./telegram";
 import { fetchValidatedImages, type ImageAttachmentRef } from "./vision";
 
 export const AI_UNAVAILABLE = "API AI chưa trả về câu trả lời hợp lệ sau các lần thử. Bạn thử lại sau nhé.";
@@ -238,6 +238,8 @@ export async function handleLLMQueueMessage(
     const clearProgressReaction = async (): Promise<void> => {
       if (platform === "discord" && job.messageId && job.channelId) {
         await removeMessageReaction(job.channelId, job.messageId, "⏳", env.DISCORD_BOT_TOKEN, fetcher);
+      } else if (platform === "telegram" && job.messageId && job.channelId) {
+        await setTelegramReaction(job.channelId, job.messageId, null, env.TELEGRAM_BOT_TOKEN, fetcher);
       }
     };
 

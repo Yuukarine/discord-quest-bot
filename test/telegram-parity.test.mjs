@@ -361,4 +361,77 @@ describe("Telegram full Discord-parity features", () => {
     }), env, ctx);
     expect(rec.lastView().text).toContain("Đã xóa trí nhớ");
   });
+
+  it("adds 👀 progress reaction on accepted Telegram messages, clears it after reply, and syncs multi-user shared group context via Reply-Chain", async () => {
+    const env = makeEnv();
+    env.LLM_USAGE_DB.sqlite.prepare(
+      "INSERT INTO bot_ai_settings(scope_id, ai_enabled, memory_enabled, shared_context_mode) VALUES ('tg:-100555', 1, 1, 'reply_and_thread')",
+    ).run();
+    const rec = createRecorder();
+    const handler = createHandler({ fetch: rec.fetcher });
+
+    // User A asks in group -> triggers typing + 👀 reaction
+    await handler(postUpdate({
+      update_id: 100,
+      message: {
+        message_id: 700,
+        from: { id: 3001, is_bot: false, first_name: "An" },
+        chat: { id: -100555, type: "supergroup", title: "Nhóm Dev" },
+        text: "/ask Dự án dùng Cloudflare D1 nhé",
+      },
+    }), env, ctx);
+
+    const setReactCalls = () => rec.calls.filter(c => c.method === "setMessageReaction");
+    expect(setReactCalls()).toEqual([
+      expect.objectContaining({
+        body: { chat_id: "-100555", message_id: 700, reaction: [{ type: "emoji", emoji: "👀" }] },
+      }),
+    ]);
+
+    // Queue processes User A's job -> delivers reply & clears 👀 reaction (reaction: [])
+    const jobA = env.LLM_QUEUE.send.mock.calls[0][0];
+    await handleLLMQueueMessage({ messages: [{ body: jobA, ack: vi.fn(), attempts: 1 }] }, env, ctx, {
+      fetch: rec.fetcher,
+      provider: { async complete() { return "Ok mình đã ghi nhận dùng D1!"; } },
+      chunkDelayMs: 0,
+    });
+
+    const clearCall = setReactCalls().at(-1);
+    expect(clearCall.body).toEqual({ chat_id: "-100555", message_id: 700, reaction: [] });
+
+    // Find bot's reply message_id recorded in ai_message_topics
+    const botReplyId = rec.calls.find(c => c.method === "sendMessage" && c.body.chat_id === "-100555")
+      ? String(500 + rec.calls.findIndex(c => c.method === "sendMessage" && c.body.chat_id === "-100555") + 1)
+      : "503";
+
+    // User B replies to Yuuka's answer -> inherits User A's topic_id & sees [u:3001 (An)] in history!
+    await handler(postUpdate({
+      update_id: 101,
+      message: {
+        message_id: 701,
+        from: { id: 3002, is_bot: false, first_name: "Bình" },
+        chat: { id: -100555, type: "supergroup", title: "Nhóm Dev" },
+        reply_to_message: { message_id: Number(botReplyId), from: { id: 9999, is_bot: true, username: "yuukarine_ai_bot" } },
+        text: "Vậy có cần thêm Redis không?",
+      },
+    }), env, ctx);
+
+    const jobB = env.LLM_QUEUE.send.mock.calls[1][0];
+    let seenHistory = [];
+    await handleLLMQueueMessage({ messages: [{ body: jobB, ack: vi.fn(), attempts: 1 }] }, env, ctx, {
+      fetch: rec.fetcher,
+      provider: {
+        async complete(req) {
+          seenHistory = req.history ?? [];
+          return "Không cần Redis khi đã có D1 nhé!";
+        },
+      },
+      chunkDelayMs: 0,
+    });
+
+    expect(seenHistory.length).toBeGreaterThanOrEqual(2);
+    expect(seenHistory[0].content).toContain("u:3001 (An)");
+    expect(seenHistory[0].content).toContain("Cloudflare D1");
+    expect(setReactCalls().at(-1).body).toEqual({ chat_id: "-100555", message_id: 701, reaction: [] });
+  });
 });

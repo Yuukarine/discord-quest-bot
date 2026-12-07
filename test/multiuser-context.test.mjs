@@ -278,7 +278,7 @@ describe("Phase-1 multi-user context synchronization", () => {
       provider,
       chunkDelayMs: 0,
     });
-    expect(tgCalls.at(-1).body.message_thread_id).toBe(42);
+    expect(tgCalls.filter(c => c.url.endsWith("/sendMessage")).at(-1).body.message_thread_id).toBe(42);
 
     // User B in same Forum Topic 42 -> inherits User A's context
     await handler(tgPost({

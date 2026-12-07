@@ -210,10 +210,13 @@ export class Conversations {
     speaker?: { id?: string; label?: string },
   ): Promise<void> {
     if (binding.epoch === null) return;
+    const platGlobal = context?.platform === "telegram" || context?.guildId?.startsWith("tg:")
+      ? "global_telegram"
+      : "global_discord";
     await this.db.prepare(`INSERT OR IGNORE INTO ai_conversation_turns(request_key, session_key, epoch, prompt, answer, speaker_id, speaker_label, created_at, expires_at)
       SELECT ?, session_key, epoch, ?, ?, ?, ?, ?, MIN(expires_at, ?) FROM ai_conversations
       WHERE session_key = ? AND epoch = ? AND enabled = 1 AND expires_at > ?
-        AND NOT EXISTS (SELECT 1 FROM bot_ai_settings WHERE scope_id = 'global' AND ai_enabled != 1)
+        AND NOT EXISTS (SELECT 1 FROM bot_ai_settings WHERE scope_id IN ('global', ?) AND ai_enabled != 1)
         AND (? IS NULL OR EXISTS (SELECT 1 FROM bot_ai_settings WHERE scope_id = ? AND memory_enabled = 1 AND ai_enabled = 1 AND blocked = 0
           AND (allowed_channels = '[]' OR EXISTS(SELECT 1 FROM json_each(allowed_channels) WHERE value = ?))))`)
       .bind(
@@ -227,6 +230,7 @@ export class Conversations {
         binding.sessionKey,
         binding.epoch,
         now,
+        platGlobal,
         context?.isDM ? null : context?.guildId ?? null,
         context?.guildId ?? null,
         context?.channelId ?? null,
