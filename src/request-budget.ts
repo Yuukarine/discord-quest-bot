@@ -17,6 +17,7 @@ export interface JobRow {
   status: string;
   content: string | null;
   lease_until: number;
+  created_at: number;
   session_key: string | null;
   conversation_epoch: number | null;
   outcome: string | null;
@@ -71,7 +72,7 @@ export class RequestBudget {
 
   get(key: string): Promise<JobRow | null> {
     return this.db.prepare(
-      "SELECT status, content, lease_until, session_key, conversation_epoch, outcome, sent_chunks, stream_state FROM ai_jobs WHERE request_key = ?",
+      "SELECT status, content, lease_until, created_at, session_key, conversation_epoch, outcome, sent_chunks, stream_state FROM ai_jobs WHERE request_key = ?",
     ).bind(key).first<JobRow>();
   }
 

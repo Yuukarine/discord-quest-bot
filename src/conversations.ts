@@ -178,31 +178,54 @@ export class Conversations {
 
     const key = await conversationKey(context);
     if (!key) return undefined;
-    const s = memoryPermitted ? await this.state(key, now) : null;
+    let s = memoryPermitted ? await this.state(key, now) : null;
+    if (context.isDM && memoryPermitted && !s) {
+      // Private 1-on-1 DM (owner/manager only) auto-enables 24h memory unless explicitly opted out via /memory off.
+      const raw = await this.db.prepare("SELECT enabled, epoch, expires_at FROM ai_conversations WHERE session_key = ?")
+        .bind(key).first<Session>();
+      if (!raw || raw.enabled === 1) {
+        const epoch = await this.ensureSharedSession(key, now);
+        s = { enabled: 1, epoch, expires_at: now + MEMORY_TTL_MS };
+      }
+    }
     if (s?.enabled === 1 && context.messageId && id(context.messageId) && context.channelId && context.userId) {
       await this.recordMessageTopic(platform, context.channelId, context.messageId, key, context.messageId, context.userId, now).catch(() => undefined);
     }
     return { sessionKey: key, epoch: s?.enabled === 1 ? s.epoch : null, shared: false, rootMessageId: context.messageId };
   }
 
-  async history(binding: ConversationBinding, now = Date.now()): Promise<ConversationTurn[]> {
-    if (binding.epoch === null) return [];
+  async historyWithMeta(
+    binding: ConversationBinding,
+    now = Date.now(),
+  ): Promise<{ turns: ConversationTurn[]; latestTurnCreatedAt: number | null }> {
+    if (binding.epoch === null) return { turns: [], latestTurnCreatedAt: null };
     const [stateRes, turnsRes] = await this.db.batch([
       this.db.prepare("SELECT enabled, epoch, expires_at FROM ai_conversations WHERE session_key = ? AND expires_at > ?")
         .bind(binding.sessionKey, now),
-      this.db.prepare(`SELECT prompt, answer, speaker_label FROM ai_conversation_turns
+      this.db.prepare(`SELECT prompt, answer, speaker_label, created_at FROM ai_conversation_turns
         WHERE session_key = ? AND epoch = ? AND expires_at > ? ORDER BY created_at, rowid`)
         .bind(binding.sessionKey, binding.epoch, now),
     ]);
     const s = stateRes.results[0] as Session | undefined;
-    if (s?.enabled !== 1 || s.epoch !== binding.epoch) return [];
-    const rows = turnsRes.results as Array<{ prompt: string; answer: string; speaker_label?: string | null }>;
-    const history = rows.flatMap(x => [
+    if (s?.enabled !== 1 || s.epoch !== binding.epoch) return { turns: [], latestTurnCreatedAt: null };
+    const rows = turnsRes.results as Array<{ prompt: string; answer: string; speaker_label?: string | null; created_at?: number }>;
+    const turns = rows.flatMap(x => [
       { role: "user" as const, content: x.speaker_label ? `[${x.speaker_label}]: ${x.prompt}` : x.prompt },
       { role: "assistant" as const, content: x.answer },
     ]);
-    if (new TextEncoder().encode(JSON.stringify(history)).byteLength > MAX_HISTORY_BYTES) throw new Error("Conversation capacity exceeded; use /forget");
-    return history;
+    if (new TextEncoder().encode(JSON.stringify(turns)).byteLength > MAX_HISTORY_BYTES) throw new Error("Conversation capacity exceeded; use /forget");
+    let latestTurnCreatedAt: number | null = null;
+    for (const r of rows) {
+      if (typeof r.created_at === "number" && (latestTurnCreatedAt === null || r.created_at > latestTurnCreatedAt)) {
+        latestTurnCreatedAt = r.created_at;
+      }
+    }
+    return { turns, latestTurnCreatedAt };
+  }
+
+  async history(binding: ConversationBinding, now = Date.now()): Promise<ConversationTurn[]> {
+    const res = await this.historyWithMeta(binding, now);
+    return res.turns;
   }
 
   async remember(

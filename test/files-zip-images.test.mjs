@@ -656,4 +656,191 @@ describe("Normal files, ZIP/Office extraction, replied-to media, and image repli
     expect(capturedReq.prompt).toContain("hello.py");
     expect(capturedReq.prompt).toContain("Xin chào từ ZIP");
   });
+
+  it("F9: DM auto-enables memory, persists ZIP summary before unlock, and coordinates queued nudge sent while Turn 1 was still running", async () => {
+    const zipBytes = await buildZip([
+      { name: "migrate.sh", content: "#!/bin/sh\necho 'sync_patch running'\n", deflate: true },
+      { name: "README.md", content: "ROOT3RB repack module", deflate: false },
+    ]);
+    const env = makeEnv();
+    const tgFetch = vi.fn(async (url) => {
+      const s = String(url);
+      if (s.includes("getFile?file_id=DM_ZIP_FILE_12345")) {
+        return Response.json({ ok: true, result: { file_path: "docs/ROOT3RB.zip", file_size: zipBytes.byteLength } });
+      }
+      if (s.includes("docs/ROOT3RB.zip")) {
+        return new Response(zipBytes, { headers: { "Content-Type": "application/zip" } });
+      }
+      return Response.json({ ok: true, result: { message_id: 950 } });
+    });
+
+    // 1. User sends ZIP in DM without ever typing /memory on
+    const r1 = await handleTelegramWebhook(
+      new Request("https://worker.test/telegram/webhook", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET,
+        },
+        body: JSON.stringify({
+          update_id: 201,
+          message: {
+            message_id: 101,
+            from: { id: 1001, is_bot: false, first_name: "Yuukari" },
+            chat: { id: 1001, type: "private" },
+            document: {
+              file_id: "DM_ZIP_FILE_12345",
+              file_name: "ROOT3RB.zip",
+              mime_type: "application/zip",
+              file_size: zipBytes.byteLength,
+            },
+          },
+        }),
+      }),
+      env,
+      tgFetch,
+      true,
+    );
+    expect(r1.status).toBe(200);
+
+    // 2. While Job 1 is still pending/running, user nudges: "Phân tích giúp t file đấy đi"
+    const r2 = await handleTelegramWebhook(
+      new Request("https://worker.test/telegram/webhook", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET,
+        },
+        body: JSON.stringify({
+          update_id: 202,
+          message: {
+            message_id: 102,
+            from: { id: 1001, is_bot: false, first_name: "Yuukari" },
+            chat: { id: 1001, type: "private" },
+            text: "Phân tích giúp t file đấy đi",
+          },
+        }),
+      }),
+      env,
+      tgFetch,
+      true,
+    );
+    expect(r2.status).toBe(200);
+    expect(env.LLM_QUEUE.send).toHaveBeenCalledTimes(2);
+    const job1 = env.LLM_QUEUE.send.mock.calls[0][0];
+    const job2 = env.LLM_QUEUE.send.mock.calls[1][0];
+
+    // Shift job2's created_at slightly earlier than completion time to guarantee deterministic queued-during-turn-1 timing
+    env.LLM_USAGE_DB.sqlite.prepare("UPDATE ai_jobs SET created_at = created_at - 5000 WHERE request_key = ?").run(job2.requestKey);
+
+    const seenReqs = [];
+    const provider = {
+      async complete() { return ""; },
+      async stream(req, hooks) {
+        seenReqs.push(req);
+        const answer = seenReqs.length === 1
+          ? "Phân tích ROOT3RB.zip: có file migrate.sh chạy sync_patch và README.md."
+          : "Mình vừa gửi xong bản phân tích ROOT3RB.zip ngay ở trên rồi nhé!";
+        await hooks.onDelta(answer);
+        return { emittedChars: answer.length, streamed: true };
+      },
+    };
+
+    // Job 2 arriving early before Job 1 finishes MUST serialize & retry cleanly
+    const earlyRetry = vi.fn();
+    await handleLLMQueueMessage(
+      { messages: [{ body: job2, ack: vi.fn(), retry: earlyRetry, attempts: 1 }] },
+      env,
+      ctx,
+      { fetch: tgFetch, provider, chunkDelayMs: 0 },
+    );
+    expect(earlyRetry).toHaveBeenCalledOnce();
+    expect(seenReqs).toHaveLength(0);
+
+    // Job 1 finishes streaming -> saves ZIP summary + answer BEFORE marking completed
+    const ack1 = vi.fn();
+    await handleLLMQueueMessage(
+      { messages: [{ body: job1, ack: ack1, retry: vi.fn(), attempts: 1 }] },
+      env,
+      ctx,
+      { fetch: tgFetch, provider, chunkDelayMs: 0 },
+    );
+    expect(ack1).toHaveBeenCalledOnce();
+
+    // Job 2 runs next -> receives Turn 1 ZIP context & full answer in history + queued-while-busy systemPrompt!
+    const ack2 = vi.fn();
+    await handleLLMQueueMessage(
+      { messages: [{ body: job2, ack: ack2, retry: vi.fn(), attempts: 2 }] },
+      env,
+      ctx,
+      { fetch: tgFetch, provider, chunkDelayMs: 0 },
+    );
+    expect(ack2).toHaveBeenCalledOnce();
+    expect(seenReqs).toHaveLength(2);
+    expect(seenReqs[1].history).toHaveLength(2);
+    expect(seenReqs[1].history[0].content).toContain("ROOT3RB.zip");
+    expect(seenReqs[1].history[0].content).toContain("migrate.sh");
+    expect(seenReqs[1].history[1].content).toContain("Phân tích ROOT3RB.zip");
+    expect(seenReqs[1].systemPrompt).toContain("Ngữ cảnh đồng bộ thời gian");
+  });
+
+  it("F10: DM auto-memory strictly honors explicit /memory off opt-out", async () => {
+    const env = makeEnv();
+    const tgFetch = vi.fn(async () => Response.json({ ok: true, result: { message_id: 960 } }));
+
+    // Turn off memory explicitly in DM
+    await handleTelegramWebhook(
+      new Request("https://worker.test/telegram/webhook", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET,
+        },
+        body: JSON.stringify({
+          update_id: 301,
+          message: {
+            message_id: 201,
+            from: { id: 1001, is_bot: false },
+            chat: { id: 1001, type: "private" },
+            text: "/memory off",
+          },
+        }),
+      }),
+      env,
+      tgFetch,
+      true,
+    );
+
+    // Next DM message must NOT revive memory or persist turns
+    await handleTelegramWebhook(
+      new Request("https://worker.test/telegram/webhook", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Telegram-Bot-Api-Secret-Token": env.TELEGRAM_WEBHOOK_SECRET,
+        },
+        body: JSON.stringify({
+          update_id: 302,
+          message: {
+            message_id: 202,
+            from: { id: 1001, is_bot: false },
+            chat: { id: 1001, type: "private" },
+            text: "Tin nhắn riêng tư không lưu",
+          },
+        }),
+      }),
+      env,
+      tgFetch,
+      true,
+    );
+    const job = env.LLM_QUEUE.send.mock.calls[0][0];
+    await handleLLMQueueMessage(
+      { messages: [{ body: job, ack: vi.fn(), attempts: 1 }] },
+      env,
+      ctx,
+      { fetch: tgFetch, provider: { complete: vi.fn(async () => "Ok không lưu nhé.") }, chunkDelayMs: 0 },
+    );
+    const turns = env.LLM_USAGE_DB.sqlite.prepare("SELECT * FROM ai_conversation_turns").all();
+    expect(turns).toHaveLength(0);
+  });
 });
