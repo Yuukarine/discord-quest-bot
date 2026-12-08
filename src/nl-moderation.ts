@@ -361,6 +361,11 @@ export async function createNLConfirmationSession(
   pendingActions: PendingNLAction[],
   now = Date.now(),
 ): Promise<{ nonce: string; expiresAt: number }> {
+  const bounded = pendingActions.slice(0, 8);
+  const actionsJson = JSON.stringify(bounded);
+  if (actionsJson.length > 16_384) {
+    throw new Error("NL confirmation payload too large");
+  }
   const nonce = generateNonceHex();
   const expiresAt = now + NL_CONFIRMATION_TTL_MS;
   await db.prepare(
@@ -374,7 +379,7 @@ export async function createNLConfirmationSession(
     ctx.chatId,
     ctx.threadId ?? null,
     ctx.sender.id,
-    JSON.stringify(pendingActions),
+    actionsJson,
     expiresAt,
     now,
   ).run();

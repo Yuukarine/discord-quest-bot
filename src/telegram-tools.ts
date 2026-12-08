@@ -382,6 +382,50 @@ function resolveTgTargetUserId(raw: unknown, targets: NLTargetRef[]): string {
   return "";
 }
 
+type TelegramAdminRight =
+  | "can_restrict_members"
+  | "can_delete_messages"
+  | "can_pin_messages"
+  | "can_change_info"
+  | "can_invite_users"
+  | "can_promote_members"
+  | "any_mod";
+
+const TELEGRAM_RIGHT_LABELS: Record<TelegramAdminRight, string> = {
+  can_restrict_members: "Ban Users / Restrict Members",
+  can_delete_messages: "Delete Messages",
+  can_pin_messages: "Pin Messages",
+  can_change_info: "Change Group Info",
+  can_invite_users: "Invite Users via Link",
+  can_promote_members: "Add New Admins",
+  any_mod: "quản trị nội dung nhóm",
+};
+
+/** Prevent a limited Telegram sub-admin from escalating privileges through the bot's broader rights. */
+async function verifyTelegramActorRight(
+  token: string | undefined,
+  chatId: string,
+  actorId: string,
+  actorRoleSource: NLAdminContext["sender"]["roleSource"],
+  requiredRight: TelegramAdminRight,
+  fetcher: typeof fetch = fetch,
+): Promise<void> {
+  if (actorRoleSource === "bot_owner" || actorRoleSource === "bot_manager" || actorRoleSource === "platform_owner") {
+    return;
+  }
+  const actor = await tgBotApi<TgChatMember>(token, "getChatMember", { chat_id: chatId, user_id: Number(actorId) }, fetcher);
+  if (actor.status === "creator") return;
+  if (actor.status !== "administrator") {
+    throw new TelegramApiError("Bạn không còn là Quản trị viên trong nhóm Telegram này.", 403);
+  }
+  const ok = requiredRight === "any_mod"
+    ? Boolean(actor.can_delete_messages || actor.can_restrict_members || actor.can_change_info || actor.can_manage_chat)
+    : Boolean(actor[requiredRight]);
+  if (!ok) {
+    throw new TelegramApiError(`Tài khoản Quản trị viên của bạn chưa có quyền ${TELEGRAM_RIGHT_LABELS[requiredRight]} trong nhóm này.`, 403);
+  }
+}
+
 async function verifyTelegramTargetGuard(
   token: string | undefined,
   chatId: string,
@@ -452,6 +496,11 @@ export async function executeTelegramTool(
   });
 
   if (toolName === "toggle_antispam") {
+    try {
+      await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "any_mod", fetcher);
+    } catch (error) {
+      return fail("denied", "GUARDRAIL_DENIED", friendlyTelegramError(error));
+    }
     const enabled = Boolean(args.enabled);
     await db.batch([
       db.prepare("INSERT OR IGNORE INTO bot_ai_settings(scope_id) VALUES (?)").bind(ctx.scopeId),
@@ -490,6 +539,7 @@ export async function executeTelegramTool(
 
       case "kick_member": {
         rightHint = "Ban Users (can_restrict_members)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_restrict_members", fetcher);
         const userId = resolveTgTargetUserId(args.user_id, ctx.targets);
         if (!validTgUserId(userId)) return fail("failed", "INVALID_TARGET", "Không xác định được Telegram User ID hợp lệ (hãy reply tin nhắn hoặc mention người có ID rõ ràng).");
         await verifyTelegramTargetGuard(token, chatId, ctx.sender.id, userId, ctx.sender.roleSource, {}, fetcher);
@@ -502,6 +552,7 @@ export async function executeTelegramTool(
 
       case "ban_member": {
         rightHint = "Ban Users (can_restrict_members)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_restrict_members", fetcher);
         const userId = resolveTgTargetUserId(args.user_id, ctx.targets);
         if (!validTgUserId(userId)) return fail("failed", "INVALID_TARGET", "Không xác định được Telegram User ID hợp lệ để ban.");
         await verifyTelegramTargetGuard(token, chatId, ctx.sender.id, userId, ctx.sender.roleSource, {}, fetcher);
@@ -526,6 +577,7 @@ export async function executeTelegramTool(
 
       case "unban_member": {
         rightHint = "Ban Users (can_restrict_members)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_restrict_members", fetcher);
         const userId = resolveTgTargetUserId(args.user_id, ctx.targets);
         if (!validTgUserId(userId)) return fail("failed", "INVALID_TARGET", "Không xác định được Telegram User ID hợp lệ để gỡ ban.");
         await verifyTelegramTargetGuard(token, chatId, ctx.sender.id, userId, ctx.sender.roleSource, { requireTargetCheck: false }, fetcher);
@@ -536,6 +588,7 @@ export async function executeTelegramTool(
 
       case "mute_member": {
         rightHint = "Ban Users (can_restrict_members)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_restrict_members", fetcher);
         const userId = resolveTgTargetUserId(args.user_id, ctx.targets);
         if (!validTgUserId(userId)) return fail("failed", "INVALID_TARGET", "Không xác định được Telegram User ID hợp lệ để mute.");
         await verifyTelegramTargetGuard(token, chatId, ctx.sender.id, userId, ctx.sender.roleSource, {}, fetcher);
@@ -563,6 +616,7 @@ export async function executeTelegramTool(
 
       case "unmute_member": {
         rightHint = "Ban Users (can_restrict_members)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_restrict_members", fetcher);
         const userId = resolveTgTargetUserId(args.user_id, ctx.targets);
         if (!validTgUserId(userId)) return fail("failed", "INVALID_TARGET", "Không xác định được Telegram User ID hợp lệ để gỡ mute.");
         await verifyTelegramTargetGuard(token, chatId, ctx.sender.id, userId, ctx.sender.roleSource, {}, fetcher);
@@ -587,6 +641,7 @@ export async function executeTelegramTool(
 
       case "delete_messages": {
         rightHint = "Delete Messages (can_delete_messages)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_delete_messages", fetcher);
         const ids = Array.isArray(args.message_ids)
           ? [...new Set(args.message_ids.map(x => Number(x)).filter(n => Number.isInteger(n) && n > 0))].slice(0, 50)
           : [];
@@ -602,6 +657,7 @@ export async function executeTelegramTool(
 
       case "pin_message": {
         rightHint = "Pin Messages (can_pin_messages)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_pin_messages", fetcher);
         const msgId = Number(args.message_id);
         if (!Number.isInteger(msgId) || msgId <= 0) return fail("failed", "INVALID_ARGS", "Thiếu message_id hợp lệ để ghim.");
         await tgBotApi(token, "pinChatMessage", {
@@ -614,6 +670,7 @@ export async function executeTelegramTool(
 
       case "unpin_message": {
         rightHint = "Pin Messages (can_pin_messages)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_pin_messages", fetcher);
         if (args.unpin_all === true) {
           await tgBotApi(token, "unpinAllChatMessages", { chat_id: chatId }, fetcher);
           return { toolCallId, toolName, executionMode: "immediate", ok: true, status: "completed", code: "OK", summary: "Đã bỏ ghim toàn bộ tin nhắn trong nhóm Telegram." };
@@ -628,6 +685,7 @@ export async function executeTelegramTool(
 
       case "set_chat_title": {
         rightHint = "Change Group Info (can_change_info)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_change_info", fetcher);
         const title = String(args.title ?? "").trim().slice(0, 128);
         if (!title) return fail("failed", "INVALID_ARGS", "Thiếu tiêu đề mới cho nhóm Telegram.");
         await tgBotApi(token, "setChatTitle", { chat_id: chatId, title }, fetcher);
@@ -636,6 +694,7 @@ export async function executeTelegramTool(
 
       case "set_chat_description": {
         rightHint = "Change Group Info (can_change_info)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_change_info", fetcher);
         const description = String(args.description ?? "").trim().slice(0, 255);
         await tgBotApi(token, "setChatDescription", { chat_id: chatId, description }, fetcher);
         return { toolCallId, toolName, executionMode: "immediate", ok: true, status: "completed", code: "OK", summary: description ? "Đã cập nhật mô tả nhóm Telegram." : "Đã xóa mô tả nhóm Telegram." };
@@ -643,6 +702,7 @@ export async function executeTelegramTool(
 
       case "create_invite_link": {
         rightHint = "Invite Users via Link (can_invite_users)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_invite_users", fetcher);
         const payload: Record<string, unknown> = { chat_id: chatId };
         if (typeof args.name === "string" && args.name.trim()) payload.name = args.name.trim().slice(0, 32);
         const expireMins = Number(args.expire_minutes);
@@ -660,6 +720,7 @@ export async function executeTelegramTool(
       case "lock_chat":
       case "unlock_chat": {
         rightHint = "Ban Users / Restrict Members (can_restrict_members)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_restrict_members", fetcher);
         const unlocked = toolName === "unlock_chat";
         await tgBotApi(token, "setChatPermissions", {
           chat_id: chatId,
@@ -684,6 +745,7 @@ export async function executeTelegramTool(
 
       case "promote_admin": {
         rightHint = "Add New Admins (can_promote_members)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_promote_members", fetcher);
         const userId = resolveTgTargetUserId(args.user_id, ctx.targets);
         if (!validTgUserId(userId)) return fail("failed", "INVALID_TARGET", "Không xác định được Telegram User ID hợp lệ để bổ nhiệm admin.");
         await verifyTelegramTargetGuard(token, chatId, ctx.sender.id, userId, ctx.sender.roleSource, { allowAdminTarget: true }, fetcher);
@@ -709,6 +771,7 @@ export async function executeTelegramTool(
 
       case "demote_admin": {
         rightHint = "Add New Admins (can_promote_members)";
+        await verifyTelegramActorRight(token, chatId, ctx.sender.id, ctx.sender.roleSource, "can_promote_members", fetcher);
         const userId = resolveTgTargetUserId(args.user_id, ctx.targets);
         if (!validTgUserId(userId)) return fail("failed", "INVALID_TARGET", "Không xác định được Telegram User ID hợp lệ để gỡ quyền admin.");
         await verifyTelegramTargetGuard(token, chatId, ctx.sender.id, userId, ctx.sender.roleSource, { allowAdminTarget: true }, fetcher);

@@ -450,15 +450,22 @@ export async function handleLLMQueueMessage(
                 let finalText = "";
 
                 for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
-                  const turn = await provider.completeWithTools({
-                    prompt: llmPrompt,
-                    systemPrompt,
-                    ...(history.length ? { history } : {}),
-                    ...(resolvedImages.length ? { images: resolvedImages } : {}),
-                    tools,
-                    toolChoice: "auto",
-                    ...(toolMessages.length ? { toolMessages } : {}),
-                  });
+                  let turn;
+                  try {
+                    turn = await provider.completeWithTools({
+                      prompt: llmPrompt,
+                      systemPrompt,
+                      ...(history.length ? { history } : {}),
+                      ...(resolvedImages.length ? { images: resolvedImages } : {}),
+                      tools,
+                      toolChoice: "auto",
+                      ...(toolMessages.length ? { toolMessages } : {}),
+                    });
+                  } catch (error) {
+                    // If earlier rounds already executed or staged moderation actions, preserve them instead of losing state.
+                    if (totalToolCalls > 0) break;
+                    throw error;
+                  }
                   if (!turn.toolCalls.length) {
                     finalText = turn.text.trim();
                     break;
@@ -557,29 +564,35 @@ export async function handleLLMQueueMessage(
                   : (binding && policy.memoryEnabled ? await conversations.telegramControls(binding) : undefined))
                 : undefined;
 
-              for (let i = 0; i < persistedParts.length; i += 1) {
-                const item = persistedParts[i];
-                const isLast = i === persistedParts.length - 1;
-                const res = await sendSingleChunk(
-                  job,
-                  env,
-                  item.text,
-                  item.seq,
-                  deliveryFetch,
-                  isLast && discordComponents.length ? discordComponents : undefined,
-                  Date.now() + DELIVERY_DEADLINE_MS,
-                  wait,
-                  undefined,
-                  isLast ? tgMarkup : undefined,
-                );
-                await budget.markChunkSent(
-                  job.requestKey,
-                  item.seq,
-                  res.discordMessageId,
-                  Date.now(),
-                  binding?.sessionKey,
-                  buildTopicMark(item.seq === 0 || isLast),
-                );
+              try {
+                for (let i = 0; i < persistedParts.length; i += 1) {
+                  const item = persistedParts[i];
+                  const isLast = i === persistedParts.length - 1;
+                  const res = await sendSingleChunk(
+                    job,
+                    env,
+                    item.text,
+                    item.seq,
+                    deliveryFetch,
+                    isLast && discordComponents.length ? discordComponents : undefined,
+                    Date.now() + DELIVERY_DEADLINE_MS,
+                    wait,
+                    undefined,
+                    isLast ? tgMarkup : undefined,
+                  );
+                  await budget.markChunkSent(
+                    job.requestKey,
+                    item.seq,
+                    res.discordMessageId,
+                    Date.now(),
+                    binding?.sessionKey,
+                    buildTopicMark(item.seq === 0 || isLast),
+                  );
+                }
+              } catch (error) {
+                console.error(JSON.stringify({ component: "ai", category: `${platform}_delivery_failed`, ...failureDetails(error) }));
+                await budget.generated(job.requestKey, null, "answered", "stream_finished");
+                throw new Error("Delivery failed; cached safe result retained for retry");
               }
               const finishOps: Array<Promise<unknown>> = [
                 budget.delivery(job.requestKey, true, "answered", "stream_finished"),

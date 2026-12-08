@@ -111,7 +111,27 @@ function makeDiscordMockFetch(overrides = {}) {
 function makeTelegramMockFetch(overrides = {}) {
   const calls = [];
   const members = overrides.members ?? {
-    "111": { status: "administrator", user: { id: 111, username: "admin" } },
+    "111": {
+      status: "administrator",
+      user: { id: 111, username: "admin" },
+      can_manage_chat: true,
+      can_restrict_members: true,
+      can_delete_messages: true,
+      can_pin_messages: true,
+      can_change_info: true,
+      can_invite_users: true,
+      can_promote_members: true,
+    },
+    "112": {
+      status: "administrator",
+      user: { id: 112, username: "pin_only_admin" },
+      can_pin_messages: true,
+      can_restrict_members: false,
+      can_delete_messages: false,
+      can_change_info: false,
+      can_invite_users: false,
+      can_promote_members: false,
+    },
     "444": { status: "creator", user: { id: 444, username: "creator" } },
     "222": { status: "member", user: { id: 222, username: "nam" } },
     "555": { status: "member", user: { id: 555, username: "troll" } },
@@ -920,5 +940,67 @@ describe("Natural Language Moderation & Management (Discord & Telegram)", () => 
     );
     expect(cbResp.status).toBe(200);
     expect(tgCalls.filter(c => c.apiMethod === "banChatMember" && c.body.user_id === 555)).toHaveLength(1);
+  });
+
+  it("T12: Discord cross-guild channel IDOR protection blocks mutating channels from another server", async () => {
+    const db = makeDb();
+    await enableScopeSettings(db, "1000", { nlMod: 1 });
+    const { fetcher: discordFetch, calls } = makeDiscordMockFetch({
+      onRequest: ({ url, method }) => {
+        if (method === "GET" && url.endsWith("/channels/99999")) {
+          return new Response(JSON.stringify({ id: "99999", guild_id: "2000", name: "other-server-general", type: 0 }), { status: 200 });
+        }
+      },
+    });
+    const env = { DISCORD_BOT_TOKEN: "tok", LLM_USAGE_DB: db };
+    const ctx = {
+      platform: "discord",
+      scopeId: "1000",
+      chatId: "7000",
+      sender: { id: "111", tier: "user", isAdmin: true, roleSource: "platform_admin" },
+      targets: [],
+    };
+
+    const rLock = await executeNLTool(env, db, ctx, { id: "idor1", name: "lock_channel", argumentsJson: JSON.stringify({ channel_id: "99999" }) }, { fetcher: discordFetch, skipLiveAdminRecheck: true });
+    const rDel = await executeNLTool(env, db, ctx, { id: "idor2", name: "delete_channel", argumentsJson: JSON.stringify({ channel_id: "99999" }) }, { fetcher: discordFetch, skipLiveAdminRecheck: true });
+    const rSlow = await executeNLTool(env, db, ctx, { id: "idor3", name: "set_slowmode", argumentsJson: JSON.stringify({ channel_id: "99999", seconds: 30 }) }, { fetcher: discordFetch, skipLiveAdminRecheck: true });
+    const rCreate = await executeNLTool(env, db, ctx, { id: "idor4", name: "create_channel", argumentsJson: JSON.stringify({ name: "leak", parent_id: "99999" }) }, { fetcher: discordFetch, skipLiveAdminRecheck: true });
+
+    for (const r of [rLock, rDel, rSlow, rCreate]) {
+      expect(r.ok).toBe(false);
+      expect(r.status).toBe("denied");
+      expect(r.code).toBe("GUARDRAIL_DENIED");
+    }
+    expect(calls.some(c => ["PUT", "PATCH", "DELETE", "POST"].includes(c.method))).toBe(false);
+  });
+
+  it("T13: Telegram limited sub-admin cannot escalate privileges through bot rights", async () => {
+    const db = makeDb();
+    await enableScopeSettings(db, "tg:-100888", { nlMod: 1 });
+    const { fetcher: tgFetch, calls } = makeTelegramMockFetch();
+    const env = { TELEGRAM_BOT_TOKEN: "tg-tok", LLM_USAGE_DB: db };
+    const limitedCtx = {
+      platform: "telegram",
+      scopeId: "tg:-100888",
+      chatId: "-100888",
+      sender: { id: "112", tier: "user", isAdmin: true, roleSource: "platform_admin" }, // ONLY has can_pin_messages
+      targets: [{ id: "555", username: "troll", source: "reply" }],
+    };
+
+    const rBan = await executeNLTool(env, db, limitedCtx, { id: "esc1", name: "ban_member", argumentsJson: JSON.stringify({ user_id: "555" }) }, { fetcher: tgFetch, skipLiveAdminRecheck: true });
+    const rLock = await executeNLTool(env, db, limitedCtx, { id: "esc2", name: "lock_chat", argumentsJson: "{}" }, { fetcher: tgFetch, skipLiveAdminRecheck: true });
+    const rPromote = await executeNLTool(env, db, limitedCtx, { id: "esc3", name: "promote_admin", argumentsJson: JSON.stringify({ user_id: "555" }) }, { fetcher: tgFetch, skipLiveAdminRecheck: true });
+    expect(rBan.ok).toBe(false);
+    expect(rBan.status).toBe("denied");
+    expect(rLock.ok).toBe(false);
+    expect(rLock.status).toBe("denied");
+    expect(rPromote.ok).toBe(false);
+    expect(rPromote.status).toBe("denied");
+    expect(calls.some(c => ["banChatMember", "setChatPermissions", "promoteChatMember"].includes(c.apiMethod))).toBe(false);
+
+    // But pinning a message succeeds because sub-admin 112 has can_pin_messages=true
+    const rPin = await executeNLTool(env, db, limitedCtx, { id: "ok1", name: "pin_message", argumentsJson: JSON.stringify({ message_id: 42 }) }, { fetcher: tgFetch, skipLiveAdminRecheck: true });
+    expect(rPin.ok).toBe(true);
+    expect(calls.some(c => c.apiMethod === "pinChatMessage" && c.body.message_id === 42)).toBe(true);
   });
 });
