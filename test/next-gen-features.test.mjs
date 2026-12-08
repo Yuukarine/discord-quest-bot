@@ -373,7 +373,7 @@ describe("Next-Gen 6-Feature Wave (Streaming Drafts, Menu Button/MiniApp 2.0, Wh
     );
     expect((await ctx2Owner.json()).data.content).toBe("Pong!");
 
-    // Telegram inline_query answers with quick Yuuka wake-word card (no /ask or self-intro card)
+    // Telegram inline_query returns empty results (no popup cards / no spinner when tagging @bot)
     const inlineCalls = [];
     const inlineFetch = vi.fn(async (url, init) => {
       inlineCalls.push({ method: String(url).split("/").pop(), body: JSON.parse(String(init?.body ?? "{}")) });
@@ -394,7 +394,7 @@ describe("Next-Gen 6-Feature Wave (Streaming Drafts, Menu Button/MiniApp 2.0, Wh
     expect(iqRes.status).toBe(200);
     expect(inlineCalls[0].method).toBe("answerInlineQuery");
     expect(inlineCalls[0].body.is_personal).toBe(true);
-    expect(inlineCalls[0].body.results).toHaveLength(1);
-    expect(inlineCalls[0].body.results[0].input_message_content.message_text).toBe("Yuuka giải thích DNS");
+    expect(inlineCalls[0].body.cache_time).toBe(0);
+    expect(inlineCalls[0].body.results).toEqual([]);
   });
 });

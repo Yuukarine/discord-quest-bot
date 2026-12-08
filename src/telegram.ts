@@ -715,36 +715,15 @@ export async function handleTelegramWebhook(
     });
   };
 
-  // Telegram Inline Mode (@BotUsername <query> from any chat — instant privacy-safe quick cards).
-  if (update.inline_query?.id && update.inline_query.from?.id) {
-    const iq = update.inline_query;
-    const rawQ = typeof iq.query === "string" ? iq.query.trim().slice(0, 500) : "";
-    const results: Array<Record<string, unknown>> = rawQ
-      ? [{
-        type: "article",
-        id: "ask_prompt",
-        title: `Hỏi Yuuka: ${rawQ.slice(0, 60)}`,
-        description: "Gửi nhanh câu hỏi gọi Yuuka vào khung chat hiện tại",
-        input_message_content: {
-          message_text: `Yuuka ${rawQ}`,
-        },
-      }]
-      : [{
-        type: "article",
-        id: "call_yuuka",
-        title: "Gọi Yuuka",
-        description: "Gửi nhanh tin nhắn gọi Yuuka vào khung chat",
-        input_message_content: {
-          message_text: "Yuuka ơi",
-        },
-      }];
+  // Telegram Inline Mode cards are intentionally disabled so tagging @BotUsername behaves like a normal mention.
+  if (update.inline_query?.id) {
     await telegramCall(
       env.TELEGRAM_BOT_TOKEN,
       "answerInlineQuery",
       JSON.stringify({
-        inline_query_id: iq.id,
-        results,
-        cache_time: 10,
+        inline_query_id: update.inline_query.id,
+        results: [],
+        cache_time: 0,
         is_personal: true,
       }),
       fetcher,
