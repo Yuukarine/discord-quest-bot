@@ -15,6 +15,7 @@ import {
 } from "../src/nl-moderation";
 import { RequestBudget } from "../src/request-budget";
 import { handleTelegramWebhook } from "../src/telegram";
+import { tgBotApi } from "../src/telegram-tools";
 import { createHandler } from "../src/index";
 import { extractDiscordTargets, gatewayClientOptions } from "../gateway/discord-gateway.mjs";
 import { signGatewayRequest } from "../gateway/gateway-core.mjs";
@@ -1191,5 +1192,24 @@ describe("Natural Language Moderation & Management (Discord & Telegram)", () => 
     expect(sentMsg.body.content).toContain("audit-ok");
     expect(sentMsg.body.content).toContain("Chờ xác nhận");
     expect(sentMsg.body.components[0].components[0].custom_id).toMatch(/^nlmod:confirm:[0-9a-f]{32}$/);
+  });
+
+  it("T18: tgBotApi enforces 256 KiB streaming response bound to protect Worker memory", async () => {
+    let cancelled = false;
+    const hugeStream = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64 * 1024));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fakeFetch = vi.fn(async () => new Response(hugeStream, {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    }));
+    await expect(tgBotApi("tg-tok", "getChat", { chat_id: -100888 }, fakeFetch))
+      .rejects.toThrow("vượt giới hạn bộ nhớ");
+    expect(cancelled).toBe(true);
   });
 });

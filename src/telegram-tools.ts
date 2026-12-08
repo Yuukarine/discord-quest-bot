@@ -52,11 +52,40 @@ export async function tgBotApi<T = unknown>(
   } catch {
     throw new TelegramApiError("Telegram không phản hồi trong thời gian cho phép.", 504);
   }
+  const MAX_TG_RESPONSE_BYTES = 256 * 1024;
   let parsed: { ok?: boolean; result?: T; description?: string; error_code?: number } | undefined;
-  try {
-    parsed = await res.json() as { ok?: boolean; result?: T; description?: string; error_code?: number };
-  } catch {
-    parsed = undefined;
+  const reader = res.body?.getReader();
+  if (reader) {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_TG_RESPONSE_BYTES) {
+          await reader.cancel();
+          throw new TelegramApiError("Telegram trả phản hồi vượt giới hạn bộ nhớ cho phép.", 502);
+        }
+        chunks.push(value);
+      }
+    } catch (error) {
+      if (error instanceof TelegramApiError) throw error;
+      throw new TelegramApiError("Không đọc được phản hồi từ Telegram.", 502);
+    } finally {
+      reader.releaseLock();
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(bytes)) as { ok?: boolean; result?: T; description?: string; error_code?: number };
+    } catch {
+      parsed = undefined;
+    }
   }
   if (!res.ok || !parsed?.ok) {
     const code = parsed?.error_code ?? res.status;
