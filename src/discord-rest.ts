@@ -1,6 +1,7 @@
 import { httpFailure } from "./failure-details";
 import { splitDiscordContent } from "./discord-content";
 import { PLATFORM_MAX_FILE_BYTES, type CodeAttachment } from "./code-attachments";
+import type { BinaryAttachment } from "./image-gen";
 
 // A complete multi-chunk delivery must fit within the shared 870s generation/session lease.
 export const DELIVERY_DEADLINE_MS = 60_000;
@@ -84,25 +85,33 @@ async function fetchWithRateLimit(
 function buildDiscordPayloadBody(
   payload: Record<string, unknown>,
   attachments?: CodeAttachment[],
+  mediaAttachments?: BinaryAttachment[],
 ): { body: string | FormData; headers: Record<string, string> } {
-  if (!attachments?.length) {
+  const textFiles = attachments ?? [];
+  const binaryFiles = mediaAttachments ?? [];
+  if (!textFiles.length && !binaryFiles.length) {
     return { body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } };
   }
-  const totalBytes = attachments.reduce((sum, item) => sum + item.byteLength, 0);
+  const totalBytes = textFiles.reduce((sum, item) => sum + item.byteLength, 0)
+    + binaryFiles.reduce((sum, item) => sum + item.byteLength, 0);
   if (totalBytes > PLATFORM_MAX_FILE_BYTES.discord) {
     throw new Error("Attachment payload exceeds Discord file size limit");
   }
   const form = new FormData();
-  form.append(
-    "payload_json",
-    JSON.stringify({
-      ...payload,
-      attachments: attachments.map((item, idx) => ({ id: idx, filename: item.filename })),
-    }),
-  );
-  attachments.forEach((item, idx) => {
+  const metaList: Array<{ id: number; filename: string }> = [];
+  let idx = 0;
+  for (const item of textFiles) {
+    metaList.push({ id: idx, filename: item.filename });
     form.append(`files[${idx}]`, new Blob([item.content], { type: item.mimeType }), item.filename);
-  });
+    idx++;
+  }
+  for (const item of binaryFiles) {
+    metaList.push({ id: idx, filename: item.filename });
+    const copy = new Uint8Array(item.bytes);
+    form.append(`files[${idx}]`, new Blob([copy], { type: item.mimeType }), item.filename);
+    idx++;
+  }
+  form.append("payload_json", JSON.stringify({ ...payload, attachments: metaList }));
   return { body: form, headers: {} };
 }
 
@@ -161,11 +170,12 @@ export interface SendChunkOptions {
   components?: Array<Record<string, unknown>>;
   replyToMessageId?: string;
   attachments?: CodeAttachment[];
+  mediaAttachments?: BinaryAttachment[];
   deadline?: number;
   wait?: (ms: number) => Promise<void>;
 }
 
-/** Send one ordered chunk (with optional code-file attachments) to a Discord channel/DM. */
+/** Send one ordered chunk (with optional code-file or image attachments) to a Discord channel/DM. */
 export async function sendChannelChunk(
   channelId: string,
   chunk: string,
@@ -182,7 +192,7 @@ export async function sendChannelChunk(
       ? { message_reference: { message_id: options.replyToMessageId, fail_if_not_exists: false } } : {}),
     ...(options.nonce ? { nonce: chunkNonce(options.nonce, options.seq), enforce_nonce: true } : {}),
   };
-  const encoded = buildDiscordPayloadBody(payload, options.attachments);
+  const encoded = buildDiscordPayloadBody(payload, options.attachments, options.mediaAttachments);
   const response = await fetchWithRateLimit(
     `https://discord.com/api/v10/channels/${channelId}/messages`,
     {
@@ -199,13 +209,13 @@ export async function sendChannelChunk(
   return { discordMessageId: await extractDiscordMessageId(response) };
 }
 
-/** Send one ordered chunk (with optional code-file attachments) to a deferred interaction webhook. */
+/** Send one ordered chunk (with optional code-file or image attachments) to a deferred interaction webhook. */
 export async function sendWebhookChunk(
   applicationId: string,
   interactionToken: string,
   chunk: string,
   fetcher: typeof fetch,
-  options: Pick<SendChunkOptions, "seq" | "components" | "attachments" | "deadline" | "wait">,
+  options: Pick<SendChunkOptions, "seq" | "components" | "attachments" | "mediaAttachments" | "deadline" | "wait">,
 ): Promise<{ discordMessageId?: string }> {
   if (!/^\d{1,20}$/.test(applicationId) || !interactionToken || interactionToken.length > 512) {
     throw new Error("Invalid application or interaction token");
@@ -219,7 +229,7 @@ export async function sendWebhookChunk(
     ...messageData(chunk),
     ...(options.components?.length ? { components: options.components } : {}),
   };
-  const encoded = buildDiscordPayloadBody(payload, options.attachments);
+  const encoded = buildDiscordPayloadBody(payload, options.attachments, options.mediaAttachments);
   const response = await fetchWithRateLimit(
     url,
     {

@@ -127,7 +127,7 @@ describe("Next-Gen 6-Feature Wave (Streaming Drafts, Menu Button/MiniApp 2.0, Wh
     const setupJson = await setupRes.json();
     expect(setupJson.ok).toBe(true);
     expect(setupJson.menu_buttons_configured).toBe(1);
-    expect(setupJson.commands_registered).toBe(18);
+    expect(setupJson.commands_registered).toBe(19);
     expect(calls.some(c => c.method === "setWebhook" && c.body.allowed_updates.includes("inline_query"))).toBe(true);
     expect(calls.some(c => c.method === "setChatMenuButton" && c.body.chat_id === 1001 && c.body.menu_button?.web_app?.url === "https://worker.test/telegram/app")).toBe(true);
 

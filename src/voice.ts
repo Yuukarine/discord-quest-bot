@@ -150,8 +150,12 @@ async function resolveTelegramAudioUrl(
     redirect: "error",
     signal: AbortSignal.timeout(AUDIO_FETCH_TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error(`Telegram getFile HTTP ${res.status}`);
-  const data = await res.json() as { ok?: boolean; result?: { file_path?: string; file_size?: number } };
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`Telegram getFile HTTP ${res.status}`);
+  }
+  const metaBytes = await readBoundedAudioBytes(res, 64 * 1024);
+  const data = JSON.parse(new TextDecoder().decode(metaBytes)) as { ok?: boolean; result?: { file_path?: string; file_size?: number } };
   const filePath = data?.result?.file_path;
   if (!data?.ok || typeof filePath !== "string" || !filePath || filePath.includes("..") || filePath.startsWith("/")) {
     throw new Error("Invalid Telegram audio file_path");

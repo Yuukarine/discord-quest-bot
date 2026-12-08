@@ -34,6 +34,16 @@ export function normalizeImageMime(value: unknown): string | null {
   return ALLOWED_IMAGE_MIMES.has(base) ? base : null;
 }
 
+export function inferImageMimeFromFilename(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const clean = value.split("?")[0].split("#")[0].trim().toLowerCase();
+  if (clean.endsWith(".png")) return "image/png";
+  if (clean.endsWith(".jpg") || clean.endsWith(".jpeg")) return "image/jpeg";
+  if (clean.endsWith(".webp")) return "image/webp";
+  if (clean.endsWith(".gif")) return "image/gif";
+  return null;
+}
+
 /** Verifies actual binary magic bytes so spoofed HTML/SVG/text cannot masquerade as an image. */
 export function detectImageMagicMime(bytes: Uint8Array): string | null {
   if (bytes.byteLength >= 8
@@ -71,12 +81,16 @@ export function isAllowedDiscordImageUrl(value: unknown): value is string {
 export function sanitizeDiscordImageRefs(raw: unknown): ImageAttachmentRef[] {
   if (!Array.isArray(raw)) return [];
   const out: ImageAttachmentRef[] = [];
+  const seen = new Set<string>();
   for (const item of raw) {
     if (out.length >= MAX_IMAGES_PER_REQUEST) break;
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const ref = item as { url?: unknown; mimeType?: unknown };
-    const mimeType = normalizeImageMime(ref.mimeType);
-    if (!mimeType || !isAllowedDiscordImageUrl(ref.url)) continue;
+    if (!isAllowedDiscordImageUrl(ref.url) || seen.has(ref.url)) continue;
+    const explicitMime = typeof ref.mimeType === "string" && ref.mimeType.trim() ? ref.mimeType : null;
+    const mimeType = explicitMime ? normalizeImageMime(explicitMime) : inferImageMimeFromFilename(ref.url);
+    if (!mimeType) continue;
+    seen.add(ref.url);
     out.push({ url: ref.url, mimeType });
   }
   return out;
@@ -136,8 +150,12 @@ async function resolveTelegramImageUrl(
     redirect: "error",
     signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS),
   });
-  if (!res.ok) throw new Error(`Telegram getFile HTTP ${res.status}`);
-  const data = await res.json() as { ok?: boolean; result?: { file_path?: string; file_size?: number } };
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`Telegram getFile HTTP ${res.status}`);
+  }
+  const metaBytes = await readBoundedBytes(res, 64 * 1024);
+  const data = JSON.parse(new TextDecoder().decode(metaBytes)) as { ok?: boolean; result?: { file_path?: string; file_size?: number } };
   const filePath = data?.result?.file_path;
   if (!data?.ok || typeof filePath !== "string" || !filePath || filePath.includes("..") || filePath.startsWith("/")) {
     throw new Error("Invalid Telegram file_path");

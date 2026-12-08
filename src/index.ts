@@ -13,8 +13,9 @@ import { handleAutoModInteraction, openAutoModKeywords } from "./automod";
 import { handleTelegramSetup, handleTelegramWebhook } from "./telegram";
 import { handleTelegramWebAppApi } from "./telegram-webapp-api";
 import { renderTelegramWebAppResponse } from "./telegram-webapp-ui";
-import { sanitizeDiscordImageRefs } from "./vision";
+import { inferImageMimeFromFilename, normalizeImageMime, sanitizeDiscordImageRefs } from "./vision";
 import { sanitizeDiscordAudioRef } from "./voice";
+import { sanitizeDiscordFileRefs, type FileAttachmentRef } from "./file-attachments";
 import { deleteKnowledgeEntry, listKnowledgeEntries, upsertKnowledgeEntry } from "./knowledge-base";
 import { V2_ACCENT, v2Container, v2InteractionResponse, v2Separator, v2Text } from "./discord-v2";
 import { hasCapability } from "./permissions";
@@ -407,8 +408,8 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
         return reply("Chưa truy cập được kho kiến thức. Nhờ chủ bot kiểm tra migration 0014.");
       }
     }
-    if (!["ask", "summary", "profile", "quota", "status"].includes(name)) return reply("Lệnh này đã ngừng triển khai. Hiện có /ping, /ask, /summary, /kb, /profile, /quota, /status, /panel, /admin-panel, /settings, /memory, /forget, /dashboard, /ai-control, /automod và /moderate; Delta Force đang chờ API.");
-    if (name !== "ask" && name !== "summary") {
+    if (!["ask", "draw", "summary", "profile", "quota", "status"].includes(name)) return reply("Lệnh này đã ngừng triển khai. Hiện có /ping, /ask, /draw, /summary, /kb, /profile, /quota, /status, /panel, /admin-panel, /settings, /memory, /forget, /dashboard, /ai-control, /automod và /moderate; Delta Force đang chờ API.");
+    if (name !== "ask" && name !== "draw" && name !== "summary") {
       if (name === "status" && tier === "user") return reply("/status chỉ dành cho chủ bot và người quản lí bot.");
       const label = { owner: "Chủ bot", manager: "Người quản lí", user: "Người dùng" }[tier];
       try {
@@ -425,6 +426,7 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
       } catch { return reply("Chưa đọc được quota server. Thử lại sau nhé."); }
     }
     const isSummaryCmd = !gateway && name === "summary";
+    const isDrawCmd = !gateway && name === "draw";
     const options = Array.isArray(data.data?.options) ? data.data.options : [];
     const focusOpt = isSummaryCmd ? options.find((x: { name?: string }) => x?.name === "focus")?.value : undefined;
     const prompt = isSummaryCmd
@@ -448,6 +450,7 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
     const channelId = gateway ? data.channelId : data.channel_id;
     const id = gateway ? data.messageId : data.id;
     if (!snowflake(id) || typeof prompt !== "string" || !prompt.trim() || prompt.length > 4000
+      || (isDrawCmd && (prompt.trim().length < 3 || prompt.trim().length > 500))
       || (!isDM && !snowflake(guildId)) || (channelId !== undefined && !snowflake(channelId))
       || (gateway && !snowflake(channelId)) || (!gateway && (!snowflake(data.application_id)
         || typeof data.token !== "string" || !data.token || data.token.length > 512))) {
@@ -485,8 +488,41 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
         )
         : []);
 
-    const rawImages = gateway ? sanitizeDiscordImageRefs(data.images) : [];
-    const audio = gateway ? sanitizeDiscordAudioRef(data.audio) : undefined;
+    let rawImages = gateway ? sanitizeDiscordImageRefs(data.images) : [];
+    let rawFiles: FileAttachmentRef[] = gateway ? sanitizeDiscordFileRefs(data.files) : [];
+    let audio = gateway ? sanitizeDiscordAudioRef(data.audio) : undefined;
+    const replyContextText = gateway && typeof data.replyContextText === "string"
+      ? data.replyContextText.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").trim().slice(0, 1200) || undefined
+      : undefined;
+
+    // Resolve optional `file` attachment on Discord slash `/ask`
+    if (!gateway && name === "ask") {
+      const fileOptId = options.find((x: { name?: string }) => x?.name === "file")?.value;
+      const resolvedAttachment = typeof fileOptId === "string" && data.data?.resolved?.attachments
+        ? data.data.resolved.attachments[fileOptId] as { url?: unknown; filename?: unknown; content_type?: unknown; size?: unknown; duration_secs?: unknown } | undefined
+        : undefined;
+      if (resolvedAttachment && typeof resolvedAttachment.url === "string") {
+        const mime = typeof resolvedAttachment.content_type === "string" ? resolvedAttachment.content_type : undefined;
+        const fname = typeof resolvedAttachment.filename === "string" ? resolvedAttachment.filename : undefined;
+        if (normalizeImageMime(mime) || (!mime && inferImageMimeFromFilename(fname ?? resolvedAttachment.url))) {
+          rawImages = sanitizeDiscordImageRefs([{ url: resolvedAttachment.url, mimeType: mime ?? inferImageMimeFromFilename(fname ?? resolvedAttachment.url) }]);
+        } else if (mime && mime.toLowerCase().startsWith("audio/")) {
+          audio = sanitizeDiscordAudioRef({
+            url: resolvedAttachment.url,
+            mimeType: mime,
+            durationSeconds: typeof resolvedAttachment.duration_secs === "number" ? resolvedAttachment.duration_secs : undefined,
+          });
+        } else {
+          rawFiles = sanitizeDiscordFileRefs([{
+            url: resolvedAttachment.url,
+            filename: fname,
+            mimeType: mime,
+            size: resolvedAttachment.size,
+          }]);
+        }
+      }
+    }
+
     const scope = isDM ? `dm:${userId}` : guildId;
     const requestKey = await hashGatewayMessageId(`${scope}:${gateway ? "gateway" : "interaction"}:${id}`);
     const budget = new RequestBudget(env.LLM_USAGE_DB);
@@ -541,7 +577,8 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
       }
       const shouldEnqueue = admission === "accepted" || (await budget.get(requestKey))?.status === "queued";
       if (shouldEnqueue) {
-        const images = policy.visionEnabled ? rawImages : [];
+        const images = !isDrawCmd && policy.visionEnabled ? rawImages : [];
+        const files = !isDrawCmd ? rawFiles : [];
         const job: LLMQueueMessage = {
           platform: "discord",
           requestKey,
@@ -559,7 +596,10 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
           ...(conversation?.shared ? { sharedTopic: true } : {}),
           ...(conversation?.rootMessageId ? { rootMessageId: conversation.rootMessageId } : {}),
           ...(images.length ? { images } : {}),
-          ...(audio ? { audio } : {}),
+          ...(files.length ? { files } : {}),
+          ...(!isDrawCmd && audio ? { audio } : {}),
+          ...(!isDrawCmd && replyContextText ? { replyContextText } : {}),
+          ...(isDrawCmd ? { drawMode: true } : {}),
         };
         try {
           await env.LLM_QUEUE!.send(job);

@@ -71,27 +71,131 @@ export function resolveInPlaceMentions(content, botUserId, mentionedUsers) {
   return resolved.replace(/[ \t]{2,}/g, " ").trim();
 }
 
-export function extractDiscordImageRefs(attachments) {
+const MAX_FILES_PER_MESSAGE = 3;
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const SUPPORTED_DOC_EXTENSIONS = new Set([
+  "zip", "docx", "xlsx", "pptx", "odt", "epub",
+  "txt", "md", "markdown", "rst", "adoc", "tex",
+  "json", "jsonc", "jsonl", "ndjson", "csv", "tsv",
+  "xml", "svg", "html", "htm", "xhtml", "css", "scss", "sass", "less",
+  "yaml", "yml", "toml", "ini", "cfg", "conf", "properties", "env", "log",
+  "sql", "graphql", "gql", "proto", "diff", "patch",
+  "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx",
+  "py", "pyi", "go", "rs", "c", "h", "cpp", "cc", "cxx", "hpp", "hh",
+  "cs", "java", "kt", "kts", "scala", "swift", "m", "mm",
+  "rb", "php", "lua", "dart", "r", "jl", "ex", "exs", "erl", "hrl",
+  "hs", "ml", "mli", "clj", "cljs", "zig", "nim", "v", "sol",
+  "sh", "bash", "zsh", "fish", "ps1", "psm1", "bat", "cmd",
+  "vue", "svelte", "astro", "prisma", "tf", "tfvars", "hcl", "nix",
+  "gradle", "cmake", "mk", "lock",
+]);
+const EXTENSIONLESS_DOC_NAMES = new Set([
+  "dockerfile", "makefile", "rakefile", "gemfile", "procfile", "justfile",
+  "readme", "license", "licence", "changelog", "contributing", "authors",
+  "gitignore", "gitattributes", "dockerignore", "editorconfig", "npmrc", "nvmrc",
+]);
+const SUPPORTED_DOC_MIMES = new Set([
+  "application/zip", "application/x-zip-compressed", "application/x-zip", "multipart/x-zip",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/json", "application/ld+json", "application/xml", "application/xhtml+xml",
+  "application/javascript", "application/x-javascript", "application/ecmascript",
+  "application/typescript", "application/x-yaml", "application/yaml", "application/toml",
+  "application/sql", "application/x-sql", "application/x-sh", "application/x-shellscript",
+  "application/x-python-code", "application/csv", "application/x-httpd-php", "image/svg+xml",
+]);
+
+function inferImageMimeFromPath(value) {
+  if (typeof value !== "string") return "";
+  const clean = value.split("?")[0].split("#")[0].trim().toLowerCase();
+  if (clean.endsWith(".png")) return "image/png";
+  if (clean.endsWith(".jpg") || clean.endsWith(".jpeg")) return "image/jpeg";
+  if (clean.endsWith(".webp")) return "image/webp";
+  if (clean.endsWith(".gif")) return "image/gif";
+  return "";
+}
+
+function isAllowedDiscordCdnUrl(url) {
+  if (typeof url !== "string" || !url || url.length > 2048) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.hash) return false;
+    return ALLOWED_IMAGE_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function extractDiscordImageRefs(attachments, embeds) {
+  const out = [];
+  const seen = new Set();
+  const pushImg = (url, mimeType) => {
+    if (out.length >= MAX_IMAGES_PER_MESSAGE || !ALLOWED_IMAGE_MIMES.has(mimeType)) return;
+    if (!isAllowedDiscordCdnUrl(url) || seen.has(url)) return;
+    seen.add(url);
+    out.push({ url, mimeType });
+  };
+  if (attachments) {
+    const list = typeof attachments.values === "function" ? [...attachments.values()] : Array.isArray(attachments) ? attachments : [];
+    for (const item of list) {
+      if (out.length >= MAX_IMAGES_PER_MESSAGE) break;
+      if (!item || typeof item !== "object") continue;
+      if (typeof item.size === "number" && item.size > MAX_IMAGE_BYTES) continue;
+      const url = typeof item.url === "string" ? item.url : "";
+      const rawMime = typeof item.contentType === "string" ? item.contentType.split(";")[0].trim().toLowerCase() : "";
+      const normalized = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+      const mimeType = normalized || inferImageMimeFromPath(item.name || url);
+      pushImg(url, mimeType);
+    }
+  }
+  if (Array.isArray(embeds) && out.length < MAX_IMAGES_PER_MESSAGE) {
+    for (const embed of embeds) {
+      if (out.length >= MAX_IMAGES_PER_MESSAGE || !embed || typeof embed !== "object") continue;
+      for (const candidate of [embed.image?.url, embed.thumbnail?.url]) {
+        if (typeof candidate !== "string") continue;
+        const mimeType = inferImageMimeFromPath(candidate);
+        if (mimeType) pushImg(candidate, mimeType);
+      }
+    }
+  }
+  return out;
+}
+
+export function extractDiscordFileRefs(attachments) {
   if (!attachments) return [];
   const list = typeof attachments.values === "function" ? [...attachments.values()] : Array.isArray(attachments) ? attachments : [];
   const out = [];
+  const seen = new Set();
   for (const item of list) {
-    if (out.length >= MAX_IMAGES_PER_MESSAGE) break;
+    if (out.length >= MAX_FILES_PER_MESSAGE) break;
     if (!item || typeof item !== "object") continue;
-    const rawMime = typeof item.contentType === "string" ? item.contentType.split(";")[0].trim().toLowerCase() : "";
-    const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
-    if (!ALLOWED_IMAGE_MIMES.has(mimeType)) continue;
-    if (typeof item.size === "number" && item.size > MAX_IMAGE_BYTES) continue;
+    if (typeof item.size === "number" && item.size > MAX_FILE_BYTES) continue;
     const url = typeof item.url === "string" ? item.url : "";
-    if (!url || url.length > 2048) continue;
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.hash) continue;
-      if (!ALLOWED_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())) continue;
-      out.push({ url, mimeType });
-    } catch {
+    if (!isAllowedDiscordCdnUrl(url) || seen.has(url)) continue;
+    const rawMime = typeof item.contentType === "string" ? item.contentType.split(";")[0].trim().toLowerCase() : "";
+    if ((rawMime.startsWith("image/") && rawMime !== "image/svg+xml") || rawMime.startsWith("audio/") || rawMime.startsWith("video/")) {
       continue;
     }
+    const rawName = typeof item.name === "string" && item.name.trim()
+      ? item.name.trim()
+      : (url.split("?")[0].split("/").pop() || "attachment.txt");
+    const safeName = rawName.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, "_").slice(0, 128) || "attachment.txt";
+    const lowerName = safeName.toLowerCase();
+    const dot = lowerName.lastIndexOf(".");
+    const ext = dot > 0 && dot < lowerName.length - 1 ? lowerName.slice(dot + 1) : "";
+    const supported = rawMime.startsWith("text/")
+      || SUPPORTED_DOC_MIMES.has(rawMime)
+      || (ext && SUPPORTED_DOC_EXTENSIONS.has(ext))
+      || EXTENSIONLESS_DOC_NAMES.has(lowerName.replace(/^\./, ""));
+    if (!supported) continue;
+    seen.add(url);
+    out.push({
+      url,
+      filename: safeName,
+      ...(rawMime ? { mimeType: rawMime } : {}),
+      ...(typeof item.size === "number" && Number.isFinite(item.size) ? { size: Math.trunc(item.size) } : {}),
+    });
   }
   return out;
 }
@@ -105,19 +209,12 @@ export function extractDiscordAudioRef(attachments) {
     if (!ALLOWED_AUDIO_MIMES.has(mimeType)) continue;
     if (typeof item.size === "number" && item.size > MAX_IMAGE_BYTES) continue;
     const url = typeof item.url === "string" ? item.url : "";
-    if (!url || url.length > 2048) continue;
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.hash) continue;
-      if (!ALLOWED_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())) continue;
-      const durationSeconds = typeof item.duration === "number" && Number.isFinite(item.duration) && item.duration > 0
-        ? Math.trunc(item.duration)
-        : undefined;
-      if (durationSeconds !== undefined && durationSeconds > 180) continue;
-      return { url, mimeType, ...(durationSeconds ? { durationSeconds } : {}) };
-    } catch {
-      continue;
-    }
+    if (!isAllowedDiscordCdnUrl(url)) continue;
+    const durationSeconds = typeof item.duration === "number" && Number.isFinite(item.duration) && item.duration > 0
+      ? Math.trunc(item.duration)
+      : undefined;
+    if (durationSeconds !== undefined && durationSeconds > 180) continue;
+    return { url, mimeType, ...(durationSeconds ? { durationSeconds } : {}) };
   }
   return undefined;
 }
@@ -341,7 +438,10 @@ export const startGateway = (env = process.env, {
       content: message.content, author: message.author, webhook_id: message.webhookId || undefined,
     };
     if (message.system || shouldIgnoreDiscordMessage(normalized, botUserId) || typeof message.content !== "string") return;
-    const mentionCheck = message.guildId ? extractMentionPrompt(message.content, botUserId) : message.content.trim();
+    const isDirectReplyToBot = Boolean(message.guildId && String(message.mentions?.repliedUser?.id ?? "") === botUserId);
+    const mentionCheck = message.guildId
+      ? (extractMentionPrompt(message.content, botUserId) ?? (isDirectReplyToBot ? message.content.trim() : null))
+      : message.content.trim();
     if (mentionCheck === null) {
       if (env.ENABLE_MESSAGE_CONTENT_INTENT === "1" && message.guildId && message.content.trim() && pending.size < MAX_PENDING_DELIVERIES && !seen.has(message.id)) {
         seen.add(message.id);
@@ -366,19 +466,22 @@ export const startGateway = (env = process.env, {
     const rawPrompt = message.guildId
       ? resolveInPlaceMentions(message.content, botUserId, message.mentions?.users)
       : message.content.trim();
-    const images = extractDiscordImageRefs(message.attachments);
-    const audio = extractDiscordAudioRef(message.attachments);
-    const prompt = rawPrompt
-      || (audio ? "Nghe và trả lời tin nhắn thoại này giúp mình." : "")
-      || (images.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "");
-    if (!prompt || prompt.length > 4000) return;
+    const ownImages = extractDiscordImageRefs(message.attachments, message.embeds);
+    const ownFiles = extractDiscordFileRefs(message.attachments);
+    const ownAudio = extractDiscordAudioRef(message.attachments);
+    const replyToMessageId = SNOWFLAKE_RE.test(String(message.reference?.messageId ?? ""))
+      ? String(message.reference.messageId)
+      : undefined;
+    const canInspectReply = Boolean(replyToMessageId && typeof message.fetchReference === "function");
+    const immediatePrompt = rawPrompt
+      || (ownAudio ? "Nghe và trả lời tin nhắn thoại này giúp mình." : "")
+      || (ownFiles.length ? "Đọc và phân tích nội dung tệp đính kèm này giúp mình." : "")
+      || (ownImages.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "");
+    if ((!immediatePrompt && !canInspectReply) || immediatePrompt.length > 4000) return;
     if (pending.size >= MAX_PENDING_DELIVERIES) {
       log("request_dropped", { category: "gateway_overloaded" });
       return;
     }
-    const replyToMessageId = SNOWFLAKE_RE.test(String(message.reference?.messageId ?? ""))
-      ? String(message.reference.messageId)
-      : undefined;
     const isThread = Boolean(message.channel?.isThread?.() || [10, 11, 12].includes(message.channel?.type));
     const speakerName = sanitizeSpeakerName(
       message.member?.displayName || message.author?.globalName || message.author?.username || "",
@@ -396,6 +499,53 @@ export const startGateway = (env = process.env, {
       const timer = setInterval(() => { void Promise.resolve().then(send).catch(() => undefined); }, 8_000);
       typingTimers.add(timer);
       try {
+        let images = ownImages;
+        let files = ownFiles;
+        let audio = ownAudio;
+        let replyContextText;
+        if (canInspectReply) {
+          const refMsg = await message.fetchReference().catch(() => null);
+          if (refMsg) {
+            if (images.length < MAX_IMAGES_PER_MESSAGE) {
+              const seenImg = new Set(images.map(i => i.url));
+              const refImgs = extractDiscordImageRefs(refMsg.attachments, refMsg.embeds);
+              for (const img of refImgs) {
+                if (images.length >= MAX_IMAGES_PER_MESSAGE) break;
+                if (!seenImg.has(img.url)) {
+                  seenImg.add(img.url);
+                  images = [...images, img];
+                }
+              }
+            }
+            if (files.length < MAX_FILES_PER_MESSAGE) {
+              const seenFiles = new Set(files.map(f => f.url));
+              const refFiles = extractDiscordFileRefs(refMsg.attachments);
+              for (const f of refFiles) {
+                if (files.length >= MAX_FILES_PER_MESSAGE) break;
+                if (!seenFiles.has(f.url)) {
+                  seenFiles.add(f.url);
+                  files = [...files, f];
+                }
+              }
+            }
+            if (!audio) {
+              audio = extractDiscordAudioRef(refMsg.attachments);
+            }
+            if (typeof refMsg.content === "string" && refMsg.content.trim() && String(refMsg.author?.id ?? "") !== botUserId) {
+              const refAuthor = sanitizeSpeakerName(refMsg.member?.displayName || refMsg.author?.globalName || refMsg.author?.username || "");
+              const cleanRef = refMsg.content.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").trim().slice(0, 1100);
+              if (cleanRef) {
+                replyContextText = refAuthor ? `${refAuthor}: ${cleanRef}` : cleanRef;
+              }
+            }
+          }
+        }
+        const prompt = rawPrompt
+          || (audio ? "Nghe và trả lời tin nhắn thoại này giúp mình." : "")
+          || (files.length ? "Đọc và phân tích nội dung tệp đính kèm này giúp mình." : "")
+          || (images.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "")
+          || (replyContextText ? "Phân tích và trả lời nội dung tin nhắn được reply giúp mình." : "");
+        if (!prompt || prompt.length > 4000) return;
         const payload = {
           messageId: message.id,
           channelId: message.channelId,
@@ -404,7 +554,9 @@ export const startGateway = (env = process.env, {
           userId: message.author.id,
           gatewayStartedAt,
           ...(images.length ? { images } : {}),
+          ...(files.length ? { files } : {}),
           ...(audio ? { audio } : {}),
+          ...(replyContextText ? { replyContextText } : {}),
           ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(isThread ? { isThread: true } : {}),
           ...(speakerName ? { speakerName } : {}),

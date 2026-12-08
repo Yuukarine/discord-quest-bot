@@ -11,7 +11,20 @@ import {
   handleTgExtendedCommand,
   renderOrEditTelegram,
 } from "./telegram-panel";
-import type { ImageAttachmentRef } from "./vision";
+import {
+  inferImageMimeFromFilename,
+  MAX_IMAGES_PER_REQUEST,
+  normalizeImageMime,
+  type ImageAttachmentRef,
+} from "./vision";
+import {
+  isSupportedDocumentRef,
+  MAX_FILE_BYTES,
+  MAX_FILES_PER_REQUEST,
+  sanitizeFilename,
+  type FileAttachmentRef,
+} from "./file-attachments";
+import type { BinaryAttachment } from "./image-gen";
 import { checkAndEnforceAntiSpam } from "./antispam";
 import { handleNLConfirmationInteraction, type NLTargetRef } from "./nl-moderation";
 
@@ -116,6 +129,7 @@ export async function sendTelegramChunk(
     replyToMessageId?: string;
     threadId?: string;
     attachments?: CodeAttachment[];
+    mediaAttachments?: BinaryAttachment[];
     replyMarkup?: Record<string, unknown>;
     deadline?: number;
     wait?: (ms: number) => Promise<void>;
@@ -131,14 +145,23 @@ export async function sendTelegramChunk(
     ? { message_thread_id: Number(options.threadId) }
     : {};
 
+  const mediaFiles = options.mediaAttachments ?? [];
+  const codeFiles = options.attachments ?? [];
+  const trimmedText = text.trim();
+  const inlinePhotoWithCaption = mediaFiles.length === 1
+    && mediaFiles[0].mimeType.startsWith("image/")
+    && mediaFiles[0].byteLength <= 10 * 1024 * 1024
+    && codeFiles.length === 0
+    && trimmedText.length <= 1024;
+
   let lastMessageId: string | undefined;
-  if (text.trim()) {
+  if (trimmedText && !inlinePhotoWithCaption) {
     const res = await telegramCall(
       token,
       "sendMessage",
       JSON.stringify({
         chat_id: chatId,
-        text: text.slice(0, 4096),
+        text: trimmedText.slice(0, 4096),
         disable_web_page_preview: true,
         ...replyParams,
         ...threadParams,
@@ -151,7 +174,33 @@ export async function sendTelegramChunk(
     lastMessageId = res.messageId;
   }
 
-  for (const file of options.attachments ?? []) {
+  for (const media of mediaFiles) {
+    if (media.byteLength > PLATFORM_MAX_FILE_BYTES.telegram) {
+      throw new Error("Media attachment exceeds Telegram file limit");
+    }
+    const isPhoto = media.mimeType.startsWith("image/") && media.byteLength <= 10 * 1024 * 1024;
+    const form = new FormData();
+    form.append("chat_id", chatId);
+    const caption = inlinePhotoWithCaption ? trimmedText : (media.caption ?? "").trim();
+    if (caption) {
+      form.append("caption", caption.slice(0, 1024));
+    }
+    if (options.threadId && /^\d{1,20}$/.test(options.threadId)) {
+      form.append("message_thread_id", options.threadId);
+    }
+    if (!lastMessageId && options.seq === 0 && options.replyToMessageId && /^\d{1,20}$/.test(options.replyToMessageId)) {
+      form.append("reply_parameters", JSON.stringify({ message_id: Number(options.replyToMessageId), allow_sending_without_reply: true }));
+    }
+    if (inlinePhotoWithCaption && options.replyMarkup) {
+      form.append("reply_markup", JSON.stringify(options.replyMarkup));
+    }
+    const copy = new Uint8Array(media.bytes);
+    form.append(isPhoto ? "photo" : "document", new Blob([copy], { type: media.mimeType }), media.filename);
+    const res = await telegramCall(token, isPhoto ? "sendPhoto" : "sendDocument", form, fetcher, wait, deadline);
+    lastMessageId = res.messageId ?? lastMessageId;
+  }
+
+  for (const file of codeFiles) {
     if (file.byteLength > PLATFORM_MAX_FILE_BYTES.telegram) {
       throw new Error("Attachment exceeds Telegram 50 MiB file limit");
     }
@@ -278,21 +327,32 @@ interface TelegramEntity {
   user?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
 }
 
+interface TelegramDocument {
+  file_id?: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+interface TelegramMediaFields {
+  text?: string;
+  caption?: string;
+  photo?: Array<{ file_id?: string; file_size?: number }>;
+  document?: TelegramDocument;
+  voice?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
+  audio?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
+}
+
 interface TelegramUpdate {
   update_id?: number;
-  message?: {
+  message?: TelegramMediaFields & {
     message_id?: number;
     message_thread_id?: number;
     from?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
     chat?: { id?: number; type?: string; title?: string };
-    text?: string;
-    caption?: string;
     entities?: TelegramEntity[];
     caption_entities?: TelegramEntity[];
-    photo?: Array<{ file_id?: string; file_size?: number }>;
-    voice?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
-    audio?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
-    reply_to_message?: {
+    reply_to_message?: TelegramMediaFields & {
       message_id?: number;
       from?: { id?: number; is_bot?: boolean; first_name?: string; last_name?: string; username?: string };
     };
@@ -344,8 +404,9 @@ function extractTelegramTargets(message: NonNullable<TelegramUpdate["message"]>)
   return out;
 }
 
-function extractTelegramAudioRef(message: NonNullable<TelegramUpdate["message"]>): AudioAttachmentRef | undefined {
-  const media = message.voice ?? message.audio;
+function extractSingleTelegramAudio(src: TelegramMediaFields | undefined): AudioAttachmentRef | undefined {
+  if (!src) return undefined;
+  const media = src.voice ?? src.audio;
   if (!media || typeof media.file_id !== "string" || !/^[A-Za-z0-9_-]{8,200}$/.test(media.file_id)) return undefined;
   if (typeof media.file_size === "number" && media.file_size > MAX_AUDIO_BYTES) return undefined;
   if (typeof media.duration === "number" && media.duration > MAX_AUDIO_DURATION_SECONDS) return undefined;
@@ -357,16 +418,91 @@ function extractTelegramAudioRef(message: NonNullable<TelegramUpdate["message"]>
   };
 }
 
+function extractTelegramAudioRef(message: NonNullable<TelegramUpdate["message"]>): AudioAttachmentRef | undefined {
+  return extractSingleTelegramAudio(message) ?? extractSingleTelegramAudio(message.reply_to_message);
+}
+
+function extractTelegramPhotoRefs(message: NonNullable<TelegramUpdate["message"]>): ImageAttachmentRef[] {
+  const out: ImageAttachmentRef[] = [];
+  const seen = new Set<string>();
+  const addRef = (fileId: string, mimeType: string) => {
+    if (out.length >= MAX_IMAGES_PER_REQUEST || seen.has(fileId)) return;
+    if (!/^[A-Za-z0-9_-]{8,200}$/.test(fileId)) return;
+    seen.add(fileId);
+    out.push({ telegramFileId: fileId, mimeType });
+  };
+  const inspectSource = (src: TelegramMediaFields | undefined) => {
+    if (!src || out.length >= MAX_IMAGES_PER_REQUEST) return;
+    if (Array.isArray(src.photo) && src.photo.length) {
+      const candidates = src.photo.filter(p => typeof p?.file_id === "string" && (p.file_size === undefined || p.file_size <= 4 * 1024 * 1024));
+      const best = candidates.at(-1);
+      if (best?.file_id) addRef(best.file_id, "image/jpeg");
+    }
+    const doc = src.document;
+    if (doc?.file_id && (doc.file_size === undefined || doc.file_size <= 4 * 1024 * 1024)) {
+      const imgMime = normalizeImageMime(doc.mime_type) ?? inferImageMimeFromFilename(doc.file_name);
+      if (imgMime) addRef(doc.file_id, imgMime);
+    }
+  };
+  inspectSource(message);
+  inspectSource(message.reply_to_message);
+  return out;
+}
+
+function extractTelegramFileRefs(message: NonNullable<TelegramUpdate["message"]>): FileAttachmentRef[] {
+  const out: FileAttachmentRef[] = [];
+  const seen = new Set<string>();
+  const inspectDoc = (doc: TelegramDocument | undefined) => {
+    if (!doc || out.length >= MAX_FILES_PER_REQUEST) return;
+    if (typeof doc.file_id !== "string" || !/^[A-Za-z0-9_-]{8,200}$/.test(doc.file_id) || seen.has(doc.file_id)) return;
+    if (typeof doc.file_size === "number" && doc.file_size > MAX_FILE_BYTES) return;
+    // Skip uncompressed image documents (handled by extractTelegramPhotoRefs)
+    if (normalizeImageMime(doc.mime_type) || inferImageMimeFromFilename(doc.file_name)) return;
+    const filename = sanitizeFilename(doc.file_name ?? "document.txt");
+    const mimeType = typeof doc.mime_type === "string" ? doc.mime_type.split(";")[0].trim().toLowerCase().slice(0, 128) : undefined;
+    if (!isSupportedDocumentRef(filename, mimeType)) return;
+    seen.add(doc.file_id);
+    out.push({
+      telegramFileId: doc.file_id,
+      filename,
+      ...(mimeType ? { mimeType } : {}),
+      ...(typeof doc.file_size === "number" && Number.isFinite(doc.file_size) ? { size: Math.trunc(doc.file_size) } : {}),
+    });
+  };
+  inspectDoc(message.document);
+  inspectDoc(message.reply_to_message?.document);
+  return out;
+}
+
+function extractTelegramReplyContextText(message: NonNullable<TelegramUpdate["message"]>, botUsername?: string): string | undefined {
+  const reply = message.reply_to_message;
+  if (!reply) return undefined;
+  const botNorm = botUsername?.replace(/^@/, "").toLowerCase();
+  if (reply.from?.is_bot && (!botNorm || reply.from.username?.toLowerCase() === botNorm)) {
+    return undefined;
+  }
+  const raw = (reply.text ?? reply.caption ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").trim().slice(0, 1100);
+  if (!raw) return undefined;
+  const who = telegramSpeakerName(reply.from);
+  return who ? `${who}: ${raw}` : raw;
+}
+
 function extractTelegramPrompt(message: NonNullable<TelegramUpdate["message"]>, botUsername?: string): string | null {
   const raw = (message.text ?? message.caption ?? "").trim();
   const isDM = message.chat?.type === "private";
-  const hasPhoto = Array.isArray(message.photo) && message.photo.length > 0;
+  const hasPhoto = extractTelegramPhotoRefs(message).length > 0;
+  const hasFiles = extractTelegramFileRefs(message).length > 0;
   const hasAudio = Boolean(extractTelegramAudioRef(message));
+  const hasReplyText = Boolean(extractTelegramReplyContextText(message, botUsername));
   const mediaFallback = hasAudio
     ? "Nghe và trả lời tin nhắn thoại này giúp mình."
-    : hasPhoto
-      ? "Mô tả hoặc phân tích hình ảnh này giúp mình."
-      : null;
+    : hasFiles
+      ? "Đọc và phân tích nội dung tệp đính kèm này giúp mình."
+      : hasPhoto
+        ? "Mô tả hoặc phân tích hình ảnh này giúp mình."
+        : hasReplyText
+          ? "Phân tích và trả lời nội dung tin nhắn được reply giúp mình."
+          : null;
   if (isDM) {
     if (!raw) return mediaFallback;
     return raw;
@@ -391,14 +527,6 @@ function extractTelegramPrompt(message: NonNullable<TelegramUpdate["message"]>, 
   return null;
 }
 
-function extractTelegramPhotoRefs(message: NonNullable<TelegramUpdate["message"]>): ImageAttachmentRef[] {
-  if (!Array.isArray(message.photo) || !message.photo.length) return [];
-  // Telegram orders photo sizes ascending; pick the largest photo within 4 MiB.
-  const candidates = message.photo.filter(p => typeof p?.file_id === "string" && (p.file_size === undefined || p.file_size <= 4 * 1024 * 1024));
-  const best = candidates.at(-1);
-  return best?.file_id ? [{ telegramFileId: best.file_id, mimeType: "image/jpeg" }] : [];
-}
-
 function telegramSpeakerName(from?: NonNullable<TelegramUpdate["message"]>["from"]): string | undefined {
   if (!from) return undefined;
   const full = [from.first_name, from.last_name].filter(Boolean).join(" ").trim() || from.username || "";
@@ -409,7 +537,8 @@ function telegramSpeakerName(from?: NonNullable<TelegramUpdate["message"]>["from
 export const TELEGRAM_COMMANDS = [
   { command: "start", description: "Bắt đầu & hướng dẫn dùng Yuuka AI" },
   { command: "help", description: "Xem danh sách lệnh & cách dùng" },
-  { command: "ask", description: "Hỏi Yuuka AI trong nhóm" },
+  { command: "ask", description: "Hỏi Yuuka AI trong nhóm (hỗ trợ ảnh, file thường & ZIP)" },
+  { command: "draw", description: "Tạo và trả lời bằng hình ảnh AI (Workers AI Flux)" },
   { command: "summary", description: "Tóm tắt cuộc trò chuyện hiện tại trong trí nhớ" },
   { command: "kb", description: "Xem hoặc quản lý kho kiến thức/FAQ riêng của nhóm" },
   { command: "settings", description: "Cài đặt AI, trí nhớ, đọc ảnh & tệp code cho nhóm" },
@@ -774,11 +903,12 @@ export async function handleTelegramWebhook(
   if (command === "start" || command === "help") {
     const botTag = env.TELEGRAM_BOT_USERNAME ? `@${env.TELEGRAM_BOT_USERNAME.replace(/^@/, "")}` : "@bot";
     const lines = [
-      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · nghe tin nhắn thoại · đọc hình ảnh · tự gửi code dài thành tệp · kho kiến thức FAQ nhóm · hiểu nhiều người cùng trò chuyện).",
+      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · đọc ảnh/file thường/ZIP/Office · nghe tin nhắn thoại · vẽ ảnh AI · tự gửi code dài thành tệp · kho kiến thức FAQ nhóm · hiểu nhiều người cùng trò chuyện).",
       "",
       isDM
-        ? "• Trong tin nhắn riêng này, bạn nhắn trực tiếp câu hỏi, gửi ảnh hoặc gửi tin nhắn thoại."
-        : `• Trong nhóm: dùng /ask <câu hỏi>, gọi ${botTag}, hoặc trả lời trực tiếp tin nhắn của mình (hỗ trợ ảnh & tin nhắn thoại).`,
+        ? "• Trong tin nhắn riêng này, bạn nhắn trực tiếp câu hỏi, gửi/reply ảnh, file văn bản, file ZIP hoặc tin nhắn thoại."
+        : `• Trong nhóm: dùng /ask <câu hỏi>, gọi ${botTag}, hoặc reply vào tin nhắn (có ảnh, file thường, ZIP, thoại) để hỏi mình.`,
+      "• /draw <mô tả> — Tạo và trả lời kèm hình ảnh AI (Workers AI Flux).",
       "• /summary — Tóm tắt nhanh cuộc trò chuyện hiện tại trong trí nhớ.",
       "• /kb — Xem hoặc quản lý kho kiến thức/FAQ riêng của nhóm.",
       "• /memory on | off | status — Bật hoặc tắt trí nhớ 24 giờ cho riêng bạn.",
@@ -995,9 +1125,16 @@ export async function handleTelegramWebhook(
   }
 
   const isSummaryCmd = command === "summary";
+  const isDrawCmd = command === "draw";
+  if (isDrawCmd && (!commandArg || commandArg.trim().length < 3)) {
+    await replyText(chatId, "Dùng: `/draw <mô tả hình ảnh muốn tạo>` (tối thiểu 3 ký tự, ví dụ: `/draw chú mèo phi hành gia trên sao Hỏa`).", messageId, undefined, threadId);
+    return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+  }
   const prompt = isSummaryCmd
     ? `Hãy tóm tắt ngắn gọn cuộc trò chuyện hiện tại trong trí nhớ theo gạch đầu dòng: (1) Chủ đề chính, (2) Các điểm đã thống nhất/kết luận, (3) Việc cần làm hoặc câu hỏi còn mở.${commandArg ? ` Trọng tâm thêm: ${commandArg.slice(0, 300)}` : ""}`
-    : extractTelegramPrompt(msg, env.TELEGRAM_BOT_USERNAME);
+    : isDrawCmd
+      ? commandArg.trim().slice(0, 500)
+      : extractTelegramPrompt(msg, env.TELEGRAM_BOT_USERNAME);
   if (!prompt || prompt.length > 4000) {
     if (prompt && prompt.length > 4000) {
       await replyText(chatId, "Câu hỏi vượt giới hạn 4.000 ký tự.", messageId, undefined, threadId);
@@ -1086,8 +1223,10 @@ export async function handleTelegramWebhook(
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
   if (admission === "accepted") {
-    const images = policy.visionEnabled ? extractTelegramPhotoRefs(msg) : [];
-    const audio = extractTelegramAudioRef(msg);
+    const images = !isDrawCmd && policy.visionEnabled ? extractTelegramPhotoRefs(msg) : [];
+    const files = !isDrawCmd ? extractTelegramFileRefs(msg) : [];
+    const audio = !isDrawCmd ? extractTelegramAudioRef(msg) : undefined;
+    const replyContextText = !isDrawCmd ? extractTelegramReplyContextText(msg, env.TELEGRAM_BOT_USERNAME) : undefined;
     const targets = isDM ? [] : extractTelegramTargets(msg);
     const senderUsername = typeof msg.from.username === "string"
       ? msg.from.username.replace(/[\r\n\t\[\]<>@#`]/g, " ").trim().slice(0, 32) || undefined
@@ -1109,7 +1248,10 @@ export async function handleTelegramWebhook(
       ...(conversation?.shared ? { sharedTopic: true } : {}),
       ...(conversation?.rootMessageId ? { rootMessageId: conversation.rootMessageId } : {}),
       ...(images.length ? { images } : {}),
+      ...(files.length ? { files } : {}),
       ...(audio ? { audio } : {}),
+      ...(replyContextText ? { replyContextText } : {}),
+      ...(isDrawCmd ? { drawMode: true } : {}),
     };
     try {
       await env.LLM_QUEUE.send(job);
@@ -1119,7 +1261,7 @@ export async function handleTelegramWebhook(
           "sendChatAction",
           JSON.stringify({
             chat_id: chatId,
-            action: "typing",
+            action: isDrawCmd ? "upload_photo" : "typing",
             ...(threadId && /^\d{1,20}$/.test(threadId) ? { message_thread_id: Number(threadId) } : {}),
           }),
           fetcher,
