@@ -5,11 +5,13 @@ import { checkAndEnforceAntiSpam, detectSuspiciousLinkReason } from "../src/anti
 import { getExtendedAIPolicy } from "../src/bot-settings";
 import { handleLLMQueueMessage } from "../src/llm-queue";
 import {
+  buildNLModerationSystemAddendum,
   classifyToolExecution,
   createNLConfirmationSession,
   executeNLTool,
   getToolsForPlatform,
   handleNLConfirmationInteraction,
+  recordModerationAudit,
 } from "../src/nl-moderation";
 import { RequestBudget } from "../src/request-budget";
 import { handleTelegramWebhook } from "../src/telegram";
@@ -1002,5 +1004,192 @@ describe("Natural Language Moderation & Management (Discord & Telegram)", () => 
     const rPin = await executeNLTool(env, db, limitedCtx, { id: "ok1", name: "pin_message", argumentsJson: JSON.stringify({ message_id: 42 }) }, { fetcher: tgFetch, skipLiveAdminRecheck: true });
     expect(rPin.ok).toBe(true);
     expect(calls.some(c => c.apiMethod === "pinChatMessage" && c.body.message_id === 42)).toBe(true);
+  });
+
+  it("T14: recordModerationAudit persists cleanly into D1 even with omitted targetId and reasonCode", async () => {
+    const db = makeDb();
+    await recordModerationAudit(db, {
+      platform: "discord",
+      scopeId: "1000",
+      actorId: "111",
+      action: "list_channels",
+      status: "completed",
+      targetId: null,
+      reasonCode: undefined,
+      now: 1_700_000_000_000,
+    });
+    const row = await db.prepare("SELECT action, target_id, reason_code, status FROM bot_moderation_audit WHERE scope_id = '1000'").first();
+    expect(row).toEqual({
+      action: "list_channels",
+      target_id: "-",
+      reason_code: "",
+      status: "completed",
+    });
+  });
+
+  it("T15: Discord channel-level permission overwrites block private channel discovery and mutation by non-Admin Mod", async () => {
+    const db = makeDb();
+    await enableScopeSettings(db, "1000", { nlMod: 1 });
+    // Role 1005: Mod with guild-level MANAGE_CHANNELS (16) + MANAGE_MESSAGES (8192) + VIEW_CHANNEL (1024), NOT Administrator
+    const roles = [
+      { id: "1000", name: "@everyone", permissions: "1024", position: 0 },
+      { id: "1005", name: "ChannelMod", permissions: String(16 + 8192 + 1024), position: 5 },
+      { id: "1004", name: "BotRole", permissions: "8", position: 15 },
+    ];
+    const secretChannel = {
+      id: "7999",
+      guild_id: "1000",
+      name: "secret-owner-room",
+      type: 0,
+      permission_overwrites: [{ id: "1000", type: 0, allow: "0", deny: "1024" }], // Denies VIEW_CHANNEL to @everyone
+    };
+    const publicChannel = {
+      id: "7000",
+      guild_id: "1000",
+      name: "general",
+      type: 0,
+      permission_overwrites: [],
+    };
+    const { fetcher: discordFetch, calls } = makeDiscordMockFetch({
+      roles,
+      members: {
+        "999": { user: { id: "999", bot: true }, roles: ["1004"] },
+        "115": { user: { id: "115", username: "mod" }, roles: ["1005"] },
+      },
+      onRequest: ({ url, method }) => {
+        if (method === "GET" && url.endsWith("/guilds/1000/channels")) {
+          return new Response(JSON.stringify([publicChannel, secretChannel]), { status: 200 });
+        }
+        if (method === "GET" && url.endsWith("/channels/7999")) {
+          return new Response(JSON.stringify(secretChannel), { status: 200 });
+        }
+      },
+    });
+    const env = { DISCORD_BOT_TOKEN: "tok", LLM_USAGE_DB: db };
+    const ctx = {
+      platform: "discord",
+      scopeId: "1000",
+      chatId: "7000",
+      sender: { id: "115", tier: "user", isAdmin: true, roleSource: "platform_admin" },
+      targets: [],
+    };
+
+    // list_channels hides secret-owner-room
+    const listRes = await executeNLTool(env, db, ctx, { id: "ch1", name: "list_channels", argumentsJson: "{}" }, { fetcher: discordFetch, skipLiveAdminRecheck: true });
+    expect(listRes.ok).toBe(true);
+    expect(listRes.summary).toContain("#general");
+    expect(listRes.summary).not.toContain("secret-owner-room");
+
+    // Mutating secret-owner-room is denied
+    const lockRes = await executeNLTool(env, db, ctx, { id: "ch2", name: "lock_channel", argumentsJson: JSON.stringify({ channel_id: "7999" }) }, { fetcher: discordFetch, skipLiveAdminRecheck: true });
+    expect(lockRes.ok).toBe(false);
+    expect(lockRes.status).toBe("denied");
+    expect(calls.some(c => c.method === "PUT" && c.url.includes("/channels/7999"))).toBe(false);
+  });
+
+  it("T16: Non-owner Discord Admin can update own nickname & assign lower ordinary role to self, while self-mute stays blocked", async () => {
+    const db = makeDb();
+    await enableScopeSettings(db, "1000", { nlMod: 1 });
+    const { fetcher: discordFetch, calls } = makeDiscordMockFetch();
+    const env = { DISCORD_BOT_TOKEN: "tok", LLM_USAGE_DB: db };
+    const ctx = {
+      platform: "discord",
+      scopeId: "1000",
+      chatId: "7000",
+      sender: { id: "111", tier: "user", isAdmin: true, roleSource: "platform_admin" },
+      targets: [],
+    };
+
+    const rNick = await executeNLTool(env, db, ctx, { id: "s1", name: "set_nickname", argumentsJson: JSON.stringify({ user_id: "111", nickname: "Admin Pro" }) }, { fetcher: discordFetch, skipLiveAdminRecheck: true });
+    expect(rNick.ok).toBe(true);
+    expect(calls.some(c => c.method === "PATCH" && c.url.endsWith("/guilds/1000/members/111") && c.body.nick === "Admin Pro")).toBe(true);
+
+    const rRole = await executeNLTool(env, db, ctx, { id: "s2", name: "assign_role", argumentsJson: JSON.stringify({ user_id: "111", role_id: "1002" }) }, { fetcher: discordFetch, skipLiveAdminRecheck: true });
+    expect(rRole.ok).toBe(true);
+    expect(calls.some(c => c.method === "PUT" && c.url.endsWith("/guilds/1000/members/111/roles/1002"))).toBe(true);
+
+    const rMuteSelf = await executeNLTool(env, db, ctx, { id: "s3", name: "mute_member", argumentsJson: JSON.stringify({ user_id: "111", duration_minutes: 5 }) }, { fetcher: discordFetch, skipLiveAdminRecheck: true });
+    expect(rMuteSelf.ok).toBe(false);
+    expect(rMuteSelf.status).toBe("denied");
+  });
+
+  it("T17: replyToMessageId appears in NL system addendum and Round-2 LLM failure preserves Round-1 actions & 1-tap confirm card", async () => {
+    const addendum = buildNLModerationSystemAddendum({
+      platform: "telegram",
+      scopeId: "tg:-100888",
+      chatId: "-100888",
+      messageId: "50",
+      replyToMessageId: "49",
+      sender: { id: "111", tier: "user", isAdmin: true, roleSource: "platform_admin" },
+      targets: [{ id: "555", username: "troll", source: "reply" }],
+    });
+    expect(addendum).toContain("Replied Message ID (tin nhắn đang reply): 49");
+
+    // Round 2 provider crash preserves Round 1 immediate execution + staged 1-tap confirmation
+    const db = makeDb();
+    await enableScopeSettings(db, "1000", { nlMod: 1 });
+    const { fetcher: discordFetch, calls: discordCalls } = makeDiscordMockFetch();
+    const env = {
+      LLM_API_KEY: "test-key",
+      LLM_MODEL: "gpt-test",
+      LLM_BASE_URL: "https://api.example.com/v1",
+      DISCORD_BOT_TOKEN: "discord-token-test",
+      LLM_USAGE_DB: db,
+    };
+    let llmRound = 0;
+    const combinedFetch = vi.fn(async (input, init) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("https://api.example.com")) {
+        llmRound += 1;
+        if (llmRound === 1) {
+          return new Response(JSON.stringify({
+            choices: [{
+              finish_reason: "tool_calls",
+              message: {
+                content: null,
+                tool_calls: [
+                  { id: "r1_1", type: "function", function: { name: "create_channel", arguments: JSON.stringify({ name: "audit-ok" }) } },
+                  { id: "r1_2", type: "function", function: { name: "ban_member", arguments: JSON.stringify({ user_id: "555", reason: "spam" }) } },
+                ],
+              },
+            }],
+          }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response("upstream down", { status: 503 });
+      }
+      return discordFetch(input, init);
+    });
+
+    const budget = new RequestBudget(db);
+    await budget.admit("req-r2-recover", "1000", false);
+    await handleLLMQueueMessage(
+      {
+        messages: [{
+          body: {
+            platform: "discord",
+            requestKey: "req-r2-recover",
+            prompt: "Tạo kênh #audit-ok và ban @troll",
+            guildId: "1000",
+            channelId: "7000",
+            messageId: "5020",
+            userId: "111",
+            isDM: false,
+            targets: [{ id: "555", username: "troll", source: "mention" }],
+          },
+          attempts: 1,
+          ack: vi.fn(),
+          retry: vi.fn(),
+        }],
+      },
+      env,
+      { waitUntil() {}, passThroughOnException() {} },
+      { fetch: combinedFetch, chunkDelayMs: 0, wait: async () => undefined },
+    );
+
+    const sentMsg = discordCalls.find(c => c.method === "POST" && c.url.endsWith("/channels/7000/messages"));
+    expect(sentMsg).toBeDefined();
+    expect(sentMsg.body.content).toContain("audit-ok");
+    expect(sentMsg.body.content).toContain("Chờ xác nhận");
+    expect(sentMsg.body.components[0].components[0].custom_id).toMatch(/^nlmod:confirm:[0-9a-f]{32}$/);
   });
 });

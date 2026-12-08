@@ -477,7 +477,13 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
     const senderUsername = typeof rawSenderUser === "string"
       ? rawSenderUser.replace(/[\r\n\t\[\]<>@#`]/g, " ").replace(/\s+/g, " ").trim().slice(0, 32) || undefined
       : undefined;
-    const targets = gateway ? sanitizeDiscordTargets(data.targets) : [];
+    const targets = gateway
+      ? sanitizeDiscordTargets(data.targets)
+      : (!isDM
+        ? sanitizeDiscordTargets(
+          [...String(prompt).matchAll(/<@!?(\d{1,20})>/g)].map(m => ({ id: m[1], source: "mention" })),
+        )
+        : []);
 
     const rawImages = gateway ? sanitizeDiscordImageRefs(data.images) : [];
     const audio = gateway ? sanitizeDiscordAudioRef(data.audio) : undefined;
@@ -543,6 +549,7 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
           userId,
           isDM,
           ...(gateway ? { messageId: id } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(guildId ? { guildId } : {}),
           ...(channelId ? { channelId } : {}),
           ...(!gateway ? { applicationId: data.application_id, interactionToken: data.token } : {}),

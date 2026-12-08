@@ -62,6 +62,7 @@ export interface LLMQueueMessage extends ChatContext {
   requestKey: string;
   prompt: string;
   messageId?: string;
+  replyToMessageId?: string;
   threadId?: string;
   userId?: string;
   speakerName?: string;
@@ -396,7 +397,7 @@ export async function handleLLMQueueMessage(
             // Hybrid Natural Language Moderation & Management Tool Loop:
             // STRICTLY gated by opt-in `policy.nlModerationEnabled` AND live 2-layer admin check.
             // When false (regular users, DM, or opt-in disabled), ZERO tools are ever sent to the LLM.
-            let nlModResult: { text: string; confirmationNonce?: string } | null = null;
+            let nlModResult: { text: string; confirmationNonce?: string; toolCalls: number } | null = null;
             if (!job.isDM && job.guildId && job.userId && policy.nlModerationEnabled && typeof provider.completeWithTools === "function") {
               const senderTier = platform === "telegram"
                 ? await telegramUserTier(env, env.LLM_USAGE_DB, job.userId)
@@ -426,6 +427,7 @@ export async function handleLLMQueueMessage(
                   chatId,
                   threadId: job.threadId,
                   messageId: job.messageId,
+                  replyToMessageId: job.replyToMessageId,
                   sender: {
                     id: job.userId,
                     username: job.senderUsername,
@@ -535,7 +537,7 @@ export async function handleLLMQueueMessage(
                   confirmationNonce = session.nonce;
                   finalText = `${finalText}\n${formatPendingActionsBlock(pendingActions)}`;
                 }
-                nlModResult = { text: finalText, confirmationNonce };
+                nlModResult = { text: finalText, confirmationNonce, toolCalls: totalToolCalls };
               }
             }
 
@@ -613,6 +615,16 @@ export async function handleLLMQueueMessage(
               }
               await Promise.all(finishOps);
               message.ack?.();
+              console.log(JSON.stringify({
+                component: "ai",
+                category: "delivered",
+                platform,
+                nl_mod: true,
+                total_ms: Date.now() - consumerStartMs,
+                tool_calls: nlModResult.toolCalls,
+                pending_confirm: Boolean(nlModResult.confirmationNonce),
+                chunks: persistedParts.length,
+              }));
               completedInline = true;
             } else if (typeof provider.stream === "function") {
               handledStreaming = true;

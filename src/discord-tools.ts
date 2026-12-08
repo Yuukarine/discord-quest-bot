@@ -189,6 +189,41 @@ export async function loadDiscordGuildState(
   return { guildId, botId: me.id, actorId, rest, guild, actor, bot, roles };
 }
 
+/** Compute effective Discord permissions in a channel honoring @everyone, role, and member overwrites. */
+export function effectiveChannelPerms(
+  member: GuildMember,
+  roles: GuildRole[],
+  guildId: string,
+  ownerId: string,
+  channel: Pick<DiscordChannelSummary, "permission_overwrites">,
+): bigint {
+  let bits = memberPermBits(member, roles, guildId);
+  if ((bits & DiscordExtendedPermission.ADMINISTRATOR) !== 0n || member.user?.id === ownerId) {
+    return -1n;
+  }
+  const overwrites = Array.isArray(channel.permission_overwrites) ? channel.permission_overwrites : [];
+  const everyone = overwrites.find(x => x.type === 0 && x.id === guildId);
+  if (everyone) bits = (bits & ~BigInt(everyone.deny)) | BigInt(everyone.allow);
+  let deny = 0n;
+  let allow = 0n;
+  for (const ow of overwrites) {
+    if (ow.type === 0 && member.roles.includes(ow.id)) {
+      deny |= BigInt(ow.deny);
+      allow |= BigInt(ow.allow);
+    }
+  }
+  bits = (bits & ~deny) | allow;
+  const userOw = overwrites.find(x => x.type === 1 && x.id === member.user?.id);
+  if (userOw) bits = (bits & ~BigInt(userOw.deny)) | BigInt(userOw.allow);
+  return bits;
+}
+
+function canActorSeeChannel(state: DiscordGuildState | undefined, ch: DiscordChannelSummary): boolean {
+  if (!state || !Array.isArray(ch.permission_overwrites) || ch.permission_overwrites.length === 0) return true;
+  const eff = effectiveChannelPerms(state.actor, state.roles, state.guildId, state.guild.owner_id, ch);
+  return hasDiscordPerm(eff, DiscordExtendedPermission.VIEW_CHANNEL);
+}
+
 /** Compact sanitized summary of channels and roles for LLM prompt context (untrusted metadata). */
 export async function fetchDiscordContextSummary(
   env: NLEnv,
@@ -207,6 +242,7 @@ export async function fetchDiscordContextSummary(
     ]);
     const clean = (s: string | undefined) => (s ?? "").replace(/[\r\n`<>]/g, " ").trim().slice(0, 48);
     const channelsText = channels
+      .filter(c => canActorSeeChannel(existingState, c))
       .slice(0, 35)
       .map(c => `#${clean(c.name)} (id:${c.id}, type:${c.type})`)
       .join(", ");
@@ -620,7 +656,8 @@ async function verifyMemberActionGuards(
   const actorRank = highestRolePosition(state.actor, state.roles);
   const botRank = highestRolePosition(state.bot, state.roles);
   const targetRank = highestRolePosition(target, state.roles);
-  if (!actorIsGuildOwner && actorRank <= targetRank) {
+  const selfAllowed = Boolean(options.allowSelf && targetId === state.actorId);
+  if (!actorIsGuildOwner && !selfAllowed && actorRank <= targetRank) {
     throw new AdminError("Role của bạn không cao hơn thành viên mục tiêu nên không thể thao tác.");
   }
   if (botRank <= targetRank) {
@@ -630,6 +667,30 @@ async function verifyMemberActionGuards(
     throw new AdminError("Discord không cho phép Timeout thành viên có quyền Administrator.");
   }
   return { target, permHint };
+}
+
+/** Verify channel belongs to current guild AND both actor and bot have effective channel-level permissions. */
+async function verifyChannelAccess(
+  state: DiscordGuildState,
+  channelId: string,
+  requiredPerm: bigint,
+): Promise<DiscordChannelSummary> {
+  const ch = await state.rest.request<DiscordChannelSummary>("GET", `/channels/${channelId}`);
+  if (ch.id !== channelId || ch.guild_id !== state.guildId) {
+    throw new AdminError("Kênh không thuộc server Discord hiện tại.");
+  }
+  if (Array.isArray(ch.permission_overwrites) && ch.permission_overwrites.length > 0) {
+    const required = requiredPerm | DiscordExtendedPermission.VIEW_CHANNEL;
+    const actorEff = effectiveChannelPerms(state.actor, state.roles, state.guildId, state.guild.owner_id, ch);
+    const botEff = effectiveChannelPerms(state.bot, state.roles, state.guildId, state.guild.owner_id, ch);
+    if (!hasDiscordPerm(actorEff, required)) {
+      throw new AdminError("Bạn thiếu quyền hiệu lực (hoặc bị chặn xem kênh) tại kênh Discord này.");
+    }
+    if (!hasDiscordPerm(botEff, required)) {
+      throw new AdminError("Bot thiếu quyền hiệu lực (hoặc bị chặn xem kênh) tại kênh Discord này.");
+    }
+  }
+  return ch;
 }
 
 export async function executeDiscordTool(
@@ -697,10 +758,11 @@ export async function executeDiscordTool(
     switch (toolName) {
       case "list_channels": {
         const channels = await state.rest.request<DiscordChannelSummary[]>("GET", `/guilds/${guildId}/channels`);
-        const lines = channels.slice(0, 40).map(c => `#${c.name} (ID: ${c.id}, loại: ${c.type})`);
+        const visible = channels.filter(c => canActorSeeChannel(state, c));
+        const lines = visible.slice(0, 40).map(c => `#${c.name} (ID: ${c.id}, loại: ${c.type})`);
         return {
           toolCallId, toolName, executionMode: "immediate", ok: true, status: "completed", code: "OK",
-          summary: `Danh sách ${channels.length} kênh (hiển thị tối đa 40): ${lines.join("; ")}`,
+          summary: `Danh sách ${visible.length} kênh bạn có quyền xem (hiển thị tối đa 40): ${lines.join("; ")}`,
         };
       }
 
@@ -768,10 +830,7 @@ export async function executeDiscordTool(
         const count = Math.max(1, Math.min(100, Math.floor(Number(args.count) || 5)));
         const filterUserId = args.user_id ? resolveTargetUserId(args.user_id, ctx.targets) : "";
         ({ permHint } = await verifyMemberActionGuards(state, "", DiscordExtendedPermission.MANAGE_MESSAGES));
-        const ch = await state.rest.request<DiscordChannelSummary>("GET", `/channels/${channelId}`);
-        if (ch.id !== channelId || ch.guild_id !== guildId) {
-          throw new AdminError("Kênh không thuộc server Discord hiện tại.");
-        }
+        await verifyChannelAccess(state, channelId, DiscordExtendedPermission.MANAGE_MESSAGES);
         if (dryRun) {
           return stage(channelId, `Xóa tối đa ${count} tin nhắn gần đây tại kênh <#${channelId}>${filterUserId ? ` của <@${filterUserId}>` : ""}`, { channel_id: channelId, count, ...(filterUserId ? { user_id: filterUserId } : {}) });
         }
@@ -797,10 +856,7 @@ export async function executeDiscordTool(
         if (!validDiscordId(channelId)) return fail("failed", "INVALID_CHANNEL", "Channel ID không hợp lệ.");
         const seconds = Math.max(0, Math.min(21_600, Math.floor(Number(args.seconds) || 0)));
         ({ permHint } = await verifyMemberActionGuards(state, "", DiscordExtendedPermission.MANAGE_CHANNELS));
-        const ch = await state.rest.request<DiscordChannelSummary>("GET", `/channels/${channelId}`);
-        if (ch.id !== channelId || ch.guild_id !== guildId) {
-          throw new AdminError("Kênh không thuộc server Discord hiện tại.");
-        }
+        await verifyChannelAccess(state, channelId, DiscordExtendedPermission.MANAGE_CHANNELS);
         await state.rest.request("PATCH", `/channels/${channelId}`, { rate_limit_per_user: seconds });
         return {
           toolCallId, toolName, executionMode: "immediate", ok: true, status: "completed", code: "OK",
@@ -814,10 +870,7 @@ export async function executeDiscordTool(
         const messageId = validDiscordId(args.message_id) ? String(args.message_id) : "";
         if (!validDiscordId(channelId) || !messageId) return fail("failed", "INVALID_MESSAGE", "Thiếu Channel ID hoặc Message ID hợp lệ.");
         ({ permHint } = await verifyMemberActionGuards(state, "", DiscordExtendedPermission.MANAGE_MESSAGES));
-        const ch = await state.rest.request<DiscordChannelSummary>("GET", `/channels/${channelId}`);
-        if (ch.id !== channelId || ch.guild_id !== guildId) {
-          throw new AdminError("Kênh không thuộc server Discord hiện tại.");
-        }
+        await verifyChannelAccess(state, channelId, DiscordExtendedPermission.MANAGE_MESSAGES);
         await state.rest.request(toolName === "pin_message" ? "PUT" : "DELETE", `/channels/${channelId}/pins/${messageId}`);
         return {
           toolCallId, toolName, executionMode: "immediate", ok: true, status: "completed", code: "OK",
@@ -836,10 +889,7 @@ export async function executeDiscordTool(
           payload.topic = args.topic.trim().slice(0, 512);
         }
         if (validDiscordId(args.parent_id)) {
-          const parent = await state.rest.request<DiscordChannelSummary>("GET", `/channels/${args.parent_id}`);
-          if (parent.id !== args.parent_id || parent.guild_id !== guildId) {
-            throw new AdminError("Danh mục cha (parent_id) không thuộc server Discord hiện tại.");
-          }
+          await verifyChannelAccess(state, args.parent_id, DiscordExtendedPermission.MANAGE_CHANNELS);
           payload.parent_id = args.parent_id;
         }
         const created = await state.rest.request<{ id: string; name: string }>("POST", `/guilds/${guildId}/channels`, payload);
@@ -853,10 +903,7 @@ export async function executeDiscordTool(
         const channelId = validDiscordId(args.channel_id) ? String(args.channel_id) : "";
         if (!channelId) return fail("failed", "INVALID_CHANNEL", "Thiếu Channel ID hợp lệ cần xóa.");
         ({ permHint } = await verifyMemberActionGuards(state, "", DiscordExtendedPermission.MANAGE_CHANNELS));
-        const ch = await state.rest.request<DiscordChannelSummary>("GET", `/channels/${channelId}`);
-        if (ch.id !== channelId || ch.guild_id !== guildId) {
-          throw new AdminError("Kênh không thuộc server Discord hiện tại.");
-        }
+        const ch = await verifyChannelAccess(state, channelId, DiscordExtendedPermission.MANAGE_CHANNELS);
         const reason = String(args.reason ?? "").trim().slice(0, 200);
         if (dryRun) return stage(channelId, `Xóa vĩnh viễn kênh #${ch.name} (${channelId})${reason ? ` — ${reason}` : ""}`, { channel_id: channelId, reason });
         await state.rest.request("DELETE", `/channels/${channelId}`);
@@ -868,10 +915,7 @@ export async function executeDiscordTool(
         const rawName = String(args.name ?? "").trim();
         if (!validDiscordId(channelId) || !rawName) return fail("failed", "INVALID_ARGS", "Thiếu Channel ID hoặc tên kênh mới.");
         ({ permHint } = await verifyMemberActionGuards(state, "", DiscordExtendedPermission.MANAGE_CHANNELS));
-        const ch = await state.rest.request<DiscordChannelSummary>("GET", `/channels/${channelId}`);
-        if (ch.id !== channelId || ch.guild_id !== guildId) {
-          throw new AdminError("Kênh không thuộc server Discord hiện tại.");
-        }
+        const ch = await verifyChannelAccess(state, channelId, DiscordExtendedPermission.MANAGE_CHANNELS);
         const name = normalizeChannelName(rawName, ch.type ?? 0);
         const body: Record<string, unknown> = { name };
         if (typeof args.topic === "string") body.topic = args.topic.trim().slice(0, 512);
@@ -884,10 +928,7 @@ export async function executeDiscordTool(
         const channelId = validDiscordId(args.channel_id) ? String(args.channel_id) : ctx.chatId;
         if (!validDiscordId(channelId)) return fail("failed", "INVALID_CHANNEL", "Channel ID không hợp lệ.");
         ({ permHint } = await verifyMemberActionGuards(state, "", DiscordExtendedPermission.MANAGE_CHANNELS));
-        const ch = await state.rest.request<DiscordChannelSummary>("GET", `/channels/${channelId}`);
-        if (ch.id !== channelId || ch.guild_id !== guildId) {
-          throw new AdminError("Kênh không thuộc server Discord hiện tại.");
-        }
+        const ch = await verifyChannelAccess(state, channelId, DiscordExtendedPermission.MANAGE_CHANNELS);
         const existing = (ch.permission_overwrites ?? []).find(o => o.type === 0 && o.id === guildId);
         let allowBits = existing ? BigInt(existing.allow) : 0n;
         let denyBits = existing ? BigInt(existing.deny) : 0n;

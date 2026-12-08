@@ -1101,6 +1101,7 @@ export async function handleTelegramWebhook(
       guildId: isDM ? undefined : scope,
       channelId: chatId,
       messageId,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
       ...(threadId ? { threadId } : {}),
       ...(speakerName ? { speakerName } : {}),
       ...(senderUsername ? { senderUsername } : {}),
