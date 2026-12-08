@@ -408,7 +408,7 @@ export function createHandler(dependencies: { verify?: typeof verifyDiscordReque
         return reply("Chưa truy cập được kho kiến thức. Nhờ chủ bot kiểm tra migration 0014.");
       }
     }
-    if (!["ask", "draw", "summary", "quota", "status"].includes(name)) return reply("Lệnh này đã ngừng triển khai. Để hỏi AI, chỉ cần gọi \"Yuuka ...\", tag @Yuuka hoặc reply tin nhắn của bot. Lệnh hiện có: /draw, /summary, /kb, /quota, /status, /panel, /admin-panel, /settings, /memory, /forget, /dashboard, /ai-control, /automod và /moderate.");
+    if (!["ask", "draw", "summary", "quota", "status"].includes(name)) return reply("Lệnh này đã ngừng triển khai. Trong server không cần dùng lệnh — chỉ cần gọi \"Yuuka ...\", tag @Yuuka hoặc reply kèm ảnh/file/PDF/ZIP/thoại. Các lệnh quản trị chỉ dành cho Chủ bot và Quản trị viên trong DM riêng.");
     if (name !== "ask" && name !== "draw" && name !== "summary") {
       if (name === "status" && tier === "user") return reply("/status chỉ dành cho chủ bot và người quản lí bot.");
       const label = { owner: "Chủ bot", manager: "Người quản lí", user: "Người dùng" }[tier];

@@ -1,16 +1,24 @@
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
+import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Events, GatewayIntentBits } from "discord.js";
 import { extractWakeWordPrompt as extractGatewayWakeWord } from "../gateway/gateway-core.mjs";
 import { extractWakeWordPrompt as extractTsWakeWord } from "../src/discord-message-gateway";
-import { gatewayClientOptions, startGateway } from "../gateway/discord-gateway.mjs";
+import {
+  extractDiscordAudioRef,
+  extractDiscordFileRefs,
+  gatewayClientOptions,
+  startGateway,
+} from "../gateway/discord-gateway.mjs";
 import { commandDefinitions } from "../scripts/register-commands.mjs";
 import {
   extractTelegramWakeWordPrompt,
   handleTelegramWebhook,
   TELEGRAM_COMMANDS,
 } from "../src/telegram";
+import { fetchAndExtractFiles, parsePdfAndExtract } from "../src/file-attachments";
+import { isImageGenerationIntent } from "../src/image-gen";
 import { SQLiteD1 } from "./sqlite-d1.mjs";
 
 const BOT_TOKEN = "999:TEST-TELEGRAM-TOKEN";
@@ -62,6 +70,17 @@ const tgReq = (update) => new Request("https://worker.test/telegram/webhook", {
   body: JSON.stringify(update),
 });
 
+function buildSamplePdf(streamText, compress = false) {
+  const rawStream = Buffer.from(streamText, "latin1");
+  const body = compress ? deflateSync(rawStream) : rawStream;
+  const header = Buffer.from(
+    `%PDF-1.4\n1 0 obj\n<< /Length ${body.length}${compress ? " /Filter /FlateDecode" : ""} >>\nstream\n`,
+    "latin1",
+  );
+  const footer = Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1");
+  return new Uint8Array(Buffer.concat([header, body, footer]));
+}
+
 describe("Waku-style Yuuka wake-word parsing (Discord Gateway + TS + Telegram parity)", () => {
   const positiveCases = [
     ["Yuuka hôm nay ăn gì?", "hôm nay ăn gì?"],
@@ -111,6 +130,64 @@ describe("Waku-style Yuuka wake-word parsing (Discord Gateway + TS + Telegram pa
   });
 });
 
+describe("Auto-detection of all data types & intents (PDF, audio, stickers, unsupported files, natural drawing)", () => {
+  it("extracts text from both plain and FlateDecode-compressed PDFs and notes image-only scanned PDFs", async () => {
+    const plainPdf = buildSamplePdf("BT /F1 12 Tf (Hello Yuuka PDF) Tj T* (Line two) Tj ET", false);
+    const plainRes = await parsePdfAndExtract(plainPdf, "notes.pdf");
+    expect(plainRes.kind).toBe("pdf");
+    expect(plainRes.content).toContain("Hello Yuuka PDF");
+    expect(plainRes.content).toContain("Line two");
+
+    const flatePdf = buildSamplePdf("BT /F1 12 Tf (Compressed Report 2026) Tj ET", true);
+    const flateRes = await parsePdfAndExtract(flatePdf, "report.pdf");
+    expect(flateRes.kind).toBe("pdf");
+    expect(flateRes.content).toContain("Compressed Report 2026");
+
+    const scannedPdf = new TextEncoder().encode("%PDF-1.4\n1 0 obj\n<< /Subtype /Image /Length 4 >>\nstream\nabcd\nendstream\n%%EOF");
+    const scanRes = await parsePdfAndExtract(scannedPdf, "scan.pdf");
+    expect(scanRes.kind).toBe("pdf");
+    expect(scanRes.content).toContain("ảnh scan");
+
+    // End-to-end fetchAndExtractFiles with PDF + secret redaction
+    const secretPdf = buildSamplePdf("BT (API key: sk-1234567890abcdef123456) Tj ET", true);
+    const fetched = await fetchAndExtractFiles(
+      [{ url: "https://cdn.discordapp.com/attachments/1/2/spec.pdf", filename: "spec.pdf", mimeType: "application/pdf" }],
+      {
+        fetcher: vi.fn(async () => new Response(secretPdf, { headers: { "Content-Type": "application/pdf" } })),
+        env: { LLM_API_KEY: "sk-1234567890abcdef123456" },
+      },
+    );
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0].kind).toBe("pdf");
+    expect(fetched[0].content).toContain("[REDACTED]");
+    expect(fetched[0].content).not.toContain("sk-1234567890abcdef123456");
+  });
+
+  it("auto-detects natural Vietnamese/English drawing requests while excluding diagrams/code", () => {
+    expect(isImageGenerationIntent("vẽ con mèo phi hành gia trên sao Hỏa")).toBe(true);
+    expect(isImageGenerationIntent("vẽ cô gái anime tóc xanh dưới mưa")).toBe(true);
+    expect(isImageGenerationIntent("tạo avatar phong cách cyberpunk")).toBe(true);
+    expect(isImageGenerationIntent("draw a futuristic neon city")).toBe(true);
+    expect(isImageGenerationIntent("vẽ sơ đồ kiến trúc hệ thống")).toBe(false);
+    expect(isImageGenerationIntent("vẽ biểu đồ doanh thu bằng matplotlib")).toBe(false);
+    expect(isImageGenerationIntent("vẽ mermaid flowchart đăng nhập")).toBe(false);
+  });
+
+  it("auto-detects Discord PDF, filename-inferred audio (.mp3), and unsupported attachment metadata (.mp4)", () => {
+    const files = extractDiscordFileRefs(new Map([
+      ["1", { url: "https://cdn.discordapp.com/attachments/1/2/doc.pdf", name: "doc.pdf", contentType: "application/pdf", size: 2048 }],
+      ["2", { url: "https://cdn.discordapp.com/attachments/1/2/note.mp3", name: "note.mp3", contentType: "application/octet-stream", size: 2048 }],
+    ]));
+    expect(files).toHaveLength(1);
+    expect(files[0].filename).toBe("doc.pdf");
+
+    const audio = extractDiscordAudioRef(new Map([
+      ["2", { url: "https://cdn.discordapp.com/attachments/1/2/note.mp3", name: "note.mp3", contentType: "application/octet-stream", size: 2048 }],
+    ]));
+    expect(audio).toEqual({ url: "https://cdn.discordapp.com/attachments/1/2/note.mp3", mimeType: "audio/mpeg" });
+  });
+});
+
 describe("Discord Gateway wake-word & Render MessageContent configuration", () => {
   it("enables ENABLE_MESSAGE_CONTENT_INTENT=1 in render.yaml and adds MessageContent intent when set", () => {
     const yaml = readFileSync(new URL("../render.yaml", import.meta.url), "utf8");
@@ -118,7 +195,7 @@ describe("Discord Gateway wake-word & Render MessageContent configuration", () =
     expect(gatewayClientOptions({ ENABLE_MESSAGE_CONTENT_INTENT: "1" }).intents).toContain(GatewayIntentBits.MessageContent);
   });
 
-  it("dispatches guild 'Yuuka ...' without mention/reply, resolves other mentions, pulls replied-to ZIP, and ignores false positives", async () => {
+  it("dispatches guild 'Yuuka ...' without mention/reply, resolves other mentions, pulls replied-to ZIP, notices unsupported .mp4, and ignores false positives", async () => {
     const client = new FakeClient();
     const deliver = vi.fn(async () => "success");
     const deliverAntiSpam = vi.fn(async () => undefined);
@@ -175,7 +252,21 @@ describe("Discord Gateway wake-word & Render MessageContent configuration", () =
       webhookId: null,
     });
 
-    // 4. Non-trigger messages -> must NOT call deliver
+    // 4. Unsupported video attachment with "Yuuka xem giúp" -> preserves clear unsupported metadata note
+    client.emit(Events.MessageCreate, {
+      id: "8006",
+      channelId: "789",
+      guildId: "321",
+      content: "Yuuka xem clip này giúp mình",
+      author: { id: "999", username: "minh", bot: false, system: false },
+      attachments: new Map([
+        ["v1", { url: "https://cdn.discordapp.com/attachments/1/2/demo.mp4", name: "demo.mp4", contentType: "video/mp4", size: 1024 }],
+      ]),
+      system: false,
+      webhookId: null,
+    });
+
+    // 5. Non-trigger messages -> must NOT call deliver
     client.emit(Events.MessageCreate, {
       id: "8004",
       channelId: "789",
@@ -195,7 +286,7 @@ describe("Discord Gateway wake-word & Render MessageContent configuration", () =
       webhookId: null,
     });
 
-    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(4));
     const byId = Object.fromEntries(deliver.mock.calls.map(([arg]) => {
       const parsed = JSON.parse(arg.body);
       return [parsed.messageId, parsed];
@@ -208,13 +299,14 @@ describe("Discord Gateway wake-word & Render MessageContent configuration", () =
     ]);
     expect(byId["8002"].replyContextText).toContain("lan: Mình mới nén source lên nè");
     expect(byId["8003"].prompt).toBe("Yuuka ơi");
+    expect(byId["8006"].replyContextText).toContain("demo.mp4 (video/mp4)");
     expect(byId["8004"]).toBeUndefined();
     expect(byId["8005"]).toBeUndefined();
   });
 });
 
-describe("Telegram wake-word & streamlined command sets across platforms", () => {
-  it("triggers Telegram group replies via 'Yuuka ...' without @mention/reply, supports media/reply fallback, and ignores retired commands", async () => {
+describe("Telegram zero-command groups, auto-detected media types & DM-only admin menus", () => {
+  it("auto-detects text, photos, static stickers, PDFs, audio documents, and unsupported videos in Telegram groups while ignoring ALL group slash commands", async () => {
     const env = makeEnv();
     const fetcher = vi.fn(async () => Response.json({ ok: true, result: { message_id: 99 } }));
 
@@ -240,7 +332,7 @@ describe("Telegram wake-word & streamlined command sets across platforms", () =>
       },
     }), env, fetcher);
 
-    // 3. "Yuuka" caption on a photo with no text body -> uses photo fallback
+    // 3. "Yuuka" caption on a photo with no text body -> photo fallback
     await handleTelegramWebhook(tgReq({
       update_id: 3,
       message: {
@@ -252,50 +344,120 @@ describe("Telegram wake-word & streamlined command sets across platforms", () =>
       },
     }), env, fetcher);
 
-    // 4. Retired commands + non-trigger messages must be completely ignored
+    // 4. Reply to static WebP sticker with "Yuuka nhân vật nào đây"
+    await handleTelegramWebhook(tgReq({
+      update_id: 4,
+      message: {
+        message_id: 13,
+        from: { id: 3003, is_bot: false, first_name: "Cường" },
+        chat: { id: -100777, type: "supergroup" },
+        text: "Yuuka nhân vật nào đây",
+        reply_to_message: {
+          message_id: 9,
+          from: { id: 3001, is_bot: false, first_name: "An" },
+          sticker: { file_id: "CAACAgUAAxkBAA12345678", file_size: 20000, is_animated: false, is_video: false },
+        },
+      },
+    }), env, fetcher);
+
+    // 5. Audio file sent as document (.mp3) with "Yuuka nghe hộ"
+    await handleTelegramWebhook(tgReq({
+      update_id: 5,
+      message: {
+        message_id: 14,
+        from: { id: 3004, is_bot: false, first_name: "Dũng" },
+        chat: { id: -100777, type: "supergroup" },
+        caption: "Yuuka nghe hộ",
+        document: { file_id: "BQACAgUAAxkBAA12345678", file_name: "meeting.mp3", mime_type: "application/octet-stream", file_size: 12000 },
+      },
+    }), env, fetcher);
+
+    // 6. PDF document with "Yuuka tóm tắt"
+    await handleTelegramWebhook(tgReq({
+      update_id: 6,
+      message: {
+        message_id: 15,
+        from: { id: 3005, is_bot: false, first_name: "Hà" },
+        chat: { id: -100777, type: "supergroup" },
+        caption: "Yuuka tóm tắt file này",
+        document: { file_id: "BQACAgUAAxkBAA87654321", file_name: "baocao.pdf", mime_type: "application/pdf", file_size: 25000 },
+      },
+    }), env, fetcher);
+
+    // 7. Unsupported video attachment with "Yuuka xem clip"
+    await handleTelegramWebhook(tgReq({
+      update_id: 7,
+      message: {
+        message_id: 16,
+        from: { id: 3006, is_bot: false, first_name: "Khoa" },
+        chat: { id: -100777, type: "supergroup" },
+        caption: "Yuuka xem clip",
+        video: { file_name: "clip.mp4", mime_type: "video/mp4", file_size: 500000 },
+      },
+    }), env, fetcher);
+
+    // 8. ALL group slash commands + non-trigger messages must be completely ignored
     for (const [i, text] of [
       "/start",
       "/help",
       "/ask câu hỏi cũ",
+      "/draw mèo",
+      "/summary",
+      "/settings",
+      "/kb list",
+      "/memory on",
+      "/forget",
+      "/quota",
+      "/status",
+      "/panel",
+      "/clean 5",
+      "/moderate mute 123 10",
       "/ping",
       "/profile",
       "Yuukarine ơi đi ăn",
       "Hôm nay test con Yuuka mượt quá",
     ].entries()) {
       await handleTelegramWebhook(tgReq({
-        update_id: 10 + i,
+        update_id: 20 + i,
         message: {
-          message_id: 20 + i,
-          from: { id: 3003, is_bot: false, first_name: "Chi" },
+          message_id: 40 + i,
+          from: { id: 1001, is_bot: false, first_name: "Owner" },
           chat: { id: -100777, type: "supergroup" },
           text,
         },
       }), env, fetcher);
     }
 
-    expect(env.LLM_QUEUE.send).toHaveBeenCalledTimes(3);
+    expect(env.LLM_QUEUE.send).toHaveBeenCalledTimes(7);
     expect(env.LLM_QUEUE.send.mock.calls[0][0].prompt).toBe("hôm nay thời tiết sao?");
     expect(env.LLM_QUEUE.send.mock.calls[1][0].prompt).toBe("Docker Compose khác Dockerfile chỗ nào?");
     expect(env.LLM_QUEUE.send.mock.calls[2][0]).toMatchObject({
       prompt: "Mô tả hoặc phân tích hình ảnh này giúp mình.",
       images: [{ telegramFileId: "AgACAgUAAxkBAA99999999", mimeType: "image/jpeg" }],
     });
+    expect(env.LLM_QUEUE.send.mock.calls[3][0]).toMatchObject({
+      prompt: "nhân vật nào đây",
+      images: [{ telegramFileId: "CAACAgUAAxkBAA12345678", mimeType: "image/webp" }],
+    });
+    expect(env.LLM_QUEUE.send.mock.calls[4][0]).toMatchObject({
+      prompt: "nghe hộ",
+      audio: { telegramFileId: "BQACAgUAAxkBAA12345678", mimeType: "audio/mpeg" },
+    });
+    expect(env.LLM_QUEUE.send.mock.calls[5][0]).toMatchObject({
+      prompt: "tóm tắt file này",
+      files: [{ telegramFileId: "BQACAgUAAxkBAA87654321", filename: "baocao.pdf", mimeType: "application/pdf", size: 25000 }],
+    });
+    expect(env.LLM_QUEUE.send.mock.calls[6][0].replyContextText).toContain("clip.mp4 (video/mp4)");
   });
 
-  it("removes clutter commands (/ask, /ping, /profile, /start, /help) from both Discord & Telegram menus", () => {
-    const discordGlobal = commandDefinitions("global").map(c => c.name);
-    const discordGuild = commandDefinitions("guild").map(c => c.name);
+  it("enforces zero server/group commands and keeps strictly 7 DM-only Owner/Admin commands on both platforms", () => {
+    const discordGlobal = commandDefinitions("global");
+    const discordGuild = commandDefinitions("guild");
     const tgCmds = TELEGRAM_COMMANDS.map(c => c.command);
 
-    for (const removed of ["ask", "ping", "profile"]) {
-      expect(discordGlobal).not.toContain(removed);
-      expect(discordGuild).not.toContain(removed);
-    }
-    for (const removed of ["start", "help", "ask", "ping", "profile"]) {
-      expect(tgCmds).not.toContain(removed);
-    }
-    expect(discordGlobal).toHaveLength(14);
-    expect(discordGuild).toHaveLength(11);
-    expect(tgCmds).toHaveLength(14);
+    expect(discordGuild).toEqual([]);
+    expect(discordGlobal).toHaveLength(7);
+    expect(discordGlobal.every(c => c.contexts.length === 1 && c.contexts[0] === 1 && c.integration_types.length === 1 && c.integration_types[0] === 0)).toBe(true);
+    expect(tgCmds).toEqual(["panel", "admin_panel", "ai_control", "dashboard", "status", "memory", "forget"]);
   });
 });

@@ -23,7 +23,10 @@ export function isImageGenerationIntent(prompt: string): boolean {
   if (/\b(?:mermaid|ascii|plantuml|graphviz|svg|html|css|canvas|matplotlib|chart\.js|code|script)\b/i.test(clean)) {
     return false;
   }
-  return /(?:^|\s)(?:vẽ\s+(?:giúp|cho|hộ|một|1|ảnh|hình|tranh|bức)|tạo\s+(?:giúp\s+|cho\s+|hộ\s+)?(?:một\s+|1\s+)?(?:bức\s+)?(?:hình\s+)?ảnh|sinh\s+ảnh|vẽ\s+tranh|draw\s+(?:me\s+)?(?:a|an|the)?\s*|generate\s+(?:an?\s+)?(?:image|picture|photo|illustration)|create\s+(?:an?\s+)?(?:image|picture|illustration|artwork)|make\s+(?:me\s+)?(?:an?\s+)?(?:image|picture))/i.test(clean);
+  if (/(?:sơ\s*đồ|biểu\s*đồ|đồ\s*thị|lưu\s*đồ|kiến\s*trúc|bảng\s*tính)/i.test(clean)) {
+    return false;
+  }
+  return /(?:^|[\s,.:;!?])(?:vẽ\s+(?:giúp|cho|hộ|một|1|ảnh|hình|tranh|bức|con|cô|anh|chú|cảnh|phong\s+cảnh|nhân\s+vật|logo|avatar|poster|banner|chibi|anime|người)|tạo\s+(?:giúp\s+|cho\s+|hộ\s+)?(?:một\s+|1\s+)?(?:bức\s+)?(?:hình\s+)?(?:ảnh|tranh|avatar|logo|poster|banner)|sinh\s+ảnh|vẽ\s+tranh|draw\s+(?:me\s+)?(?:a|an|the)?\s*\S+|generate\s+(?:an?\s+)?(?:image|picture|photo|illustration|art)|create\s+(?:an?\s+)?(?:image|picture|illustration|artwork)|make\s+(?:me\s+)?(?:an?\s+)?(?:image|picture))/i.test(clean);
 }
 
 export function sanitizeImagePrompt(raw: string): string {

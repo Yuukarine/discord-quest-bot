@@ -194,12 +194,12 @@ describe('panel and transport bounds',()=>{
 describe('command registration schema (offline only)',()=>{
  it('makes the panel a global bot-DM-only command, never a guild command',async()=>{
   const {commandDefinitions}=await import('../scripts/register-commands.mjs');
-  expect(commandDefinitions('guild').some(x=>x.name==='panel')).toBe(false);
+  expect(commandDefinitions('guild')).toEqual([]);
   const commands=commandDefinitions('global');
   expect(commands.find(x=>x.name==='panel')).toMatchObject({contexts:[1],integration_types:[0]});
-  expect(commands.find(x=>x.name==='draw')).toMatchObject({contexts:[0,1,2],integration_types:[0,1]});
-  expect(commands.find(x=>x.name==='summary')).toMatchObject({contexts:[0,1,2],integration_types:[0,1]});
-  expect(commands.some(x=>['ask','ping','profile','weather','wiki','loadout'].includes(x.name))).toBe(false);
+  expect(commands.find(x=>x.name==='admin-panel')).toMatchObject({contexts:[1],integration_types:[0]});
+  expect(commands.every(x=>x.contexts.length===1&&x.contexts[0]===1)).toBe(true);
+  expect(commands.some(x=>['ask','draw','summary','settings','ping','profile','weather','wiki','loadout'].includes(x.name))).toBe(false);
  });
  it('rejects invalid IDs before registration and uses safe REST options with a mock fetch',async()=>{
   const {registerCommands}=await import('../scripts/register-commands.mjs');

@@ -222,7 +222,9 @@ describe("parallel Telegram bot adapter", () => {
     const setupJson = await setupRes.json();
     expect(setupJson.ok).toBe(true);
     expect(setupJson.bot.username).toBe("yuukarine_ai_bot");
-    expect(setupJson.commands_registered).toBe(14);
+    expect(setupJson.commands_registered).toBe(7);
+    expect(calls.some(c => c.url.endsWith("/deleteMyCommands") && c.body?.scope?.type === "all_group_chats")).toBe(true);
+    expect(calls.some(c => c.url.endsWith("/setMyCommands") && c.body?.scope?.type === "all_private_chats" && c.body.commands.length === 7)).toBe(true);
     expect(calls.some(c => c.url.endsWith("/setWebhook") && c.body.secret_token === SECRET)).toBe(true);
   });
 });

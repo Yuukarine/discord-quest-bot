@@ -415,7 +415,8 @@ export async function handleLLMQueueMessage(
               ? ((parseInt(job.requestKey.slice(0, 8), 16) & 0x7fffffff) || 1)
               : 0;
             let tgDraftFailed = false;
-            const isHeavyTask = Boolean(job.files?.length || job.images?.length || job.audio || job.drawMode);
+            const wantsGeneratedImage = Boolean(job.drawMode || (env.AI && isImageGenerationIntent(job.prompt)));
+            const isHeavyTask = Boolean(job.files?.length || job.images?.length || job.audio || wantsGeneratedImage);
             const notifyHeavyProgress = async (statusText: string, tgAction: "typing" | "upload_photo" = "typing"): Promise<void> => {
               if (!isHeavyTask || !job.channelId) return;
               if (platform === "telegram") {
@@ -435,7 +436,7 @@ export async function handleLLMQueueMessage(
               }
             };
 
-            if (job.drawMode) {
+            if (wantsGeneratedImage) {
               await notifyHeavyProgress("🎨 Đang tạo hình ảnh AI theo yêu cầu của bạn...", "upload_photo");
             } else if (job.files?.length) {
               const names = job.files.map(f => f.filename).slice(0, 3).join(", ");
@@ -819,7 +820,7 @@ export async function handleLLMQueueMessage(
                     generatedMedia = [img];
                   } catch {
                     console.error(JSON.stringify({ component: "ai", category: "image_generation_unavailable" }));
-                    replyText = `${replyText}\n\n_(Hiện chưa tạo được ảnh đính kèm lúc này; bạn có thể thử lại hoặc dùng lệnh \`/draw\` nhé.)_`;
+                    replyText = `${replyText}\n\n_(Hiện chưa tạo được ảnh đính kèm lúc này; bạn thử nhắn lại sau một lát nhé.)_`;
                   }
                 }
               }

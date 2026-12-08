@@ -127,7 +127,9 @@ describe("Next-Gen 6-Feature Wave (Streaming Drafts, Menu Button/MiniApp 2.0, Wh
     const setupJson = await setupRes.json();
     expect(setupJson.ok).toBe(true);
     expect(setupJson.menu_buttons_configured).toBe(1);
-    expect(setupJson.commands_registered).toBe(14);
+    expect(setupJson.commands_registered).toBe(7);
+    expect(calls.some(c => c.method === "deleteMyCommands" && c.body?.scope?.type === "all_group_chats")).toBe(true);
+    expect(calls.some(c => c.method === "setMyCommands" && c.body?.scope?.type === "all_private_chats")).toBe(true);
     expect(calls.some(c => c.method === "setWebhook" && c.body.allowed_updates.includes("inline_query"))).toBe(true);
     expect(calls.some(c => c.method === "setChatMenuButton" && c.body.chat_id === 1001 && c.body.menu_button?.web_app?.url === "https://worker.test/telegram/app")).toBe(true);
 
@@ -348,16 +350,15 @@ describe("Next-Gen 6-Feature Wave (Streaming Drafts, Menu Button/MiniApp 2.0, Wh
     expect(env.LLM_QUEUE.send.mock.calls[0][0].prompt).toContain("tóm tắt ngắn gọn");
   });
 
-  it("6. supports Discord User-Installed App command definitions/context=2 and Telegram inline_query quick cards", async () => {
+  it("6. keeps Discord commands strictly DM-only for Owner/Managers and returns empty Telegram inline_query results", async () => {
     const defs = commandDefinitions("global");
     const byName = n => defs.find(c => c.name === n);
-    expect(byName("ask")).toBeUndefined();
-    expect(byName("ping")).toBeUndefined();
-    expect(byName("profile")).toBeUndefined();
-    expect(byName("draw")).toMatchObject({ integration_types: [0, 1], contexts: [0, 1, 2] });
-    expect(byName("summary")).toMatchObject({ integration_types: [0, 1], contexts: [0, 1, 2] });
-    expect(byName("kb")).toMatchObject({ integration_types: [0], contexts: [0] });
+    for (const removed of ["ask", "draw", "summary", "kb", "settings", "ping", "profile"]) {
+      expect(byName(removed)).toBeUndefined();
+    }
     expect(byName("panel")).toMatchObject({ integration_types: [0], contexts: [1] });
+    expect(byName("admin-panel")).toMatchObject({ integration_types: [0], contexts: [1] });
+    expect(defs.every(c => c.contexts.length === 1 && c.contexts[0] === 1)).toBe(true);
 
     // Discord context=2 User-Installed App interaction for Owner succeeds
     const env = makeEnv();

@@ -75,7 +75,7 @@ export function resolveInPlaceMentions(content, botUserId, mentionedUsers) {
 const MAX_FILES_PER_MESSAGE = 3;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const SUPPORTED_DOC_EXTENSIONS = new Set([
-  "zip", "docx", "xlsx", "pptx", "odt", "epub",
+  "zip", "docx", "xlsx", "pptx", "odt", "epub", "pdf",
   "txt", "md", "markdown", "rst", "adoc", "tex",
   "json", "jsonc", "jsonl", "ndjson", "csv", "tsv",
   "xml", "svg", "html", "htm", "xhtml", "css", "scss", "sass", "less",
@@ -97,6 +97,7 @@ const EXTENSIONLESS_DOC_NAMES = new Set([
 ]);
 const SUPPORTED_DOC_MIMES = new Set([
   "application/zip", "application/x-zip-compressed", "application/x-zip", "multipart/x-zip",
+  "application/pdf", "application/x-pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -114,6 +115,17 @@ function inferImageMimeFromPath(value) {
   if (clean.endsWith(".jpg") || clean.endsWith(".jpeg")) return "image/jpeg";
   if (clean.endsWith(".webp")) return "image/webp";
   if (clean.endsWith(".gif")) return "image/gif";
+  return "";
+}
+
+function inferAudioMimeFromPath(value) {
+  if (typeof value !== "string") return "";
+  const clean = value.split("?")[0].split("#")[0].trim().toLowerCase();
+  if (clean.endsWith(".ogg") || clean.endsWith(".oga") || clean.endsWith(".opus")) return "audio/ogg";
+  if (clean.endsWith(".mp3")) return "audio/mpeg";
+  if (clean.endsWith(".m4a")) return "audio/mp4";
+  if (clean.endsWith(".wav")) return "audio/wav";
+  if (clean.endsWith(".webm")) return "audio/webm";
   return "";
 }
 
@@ -182,6 +194,7 @@ export function extractDiscordFileRefs(attachments) {
       ? item.name.trim()
       : (url.split("?")[0].split("/").pop() || "attachment.txt");
     const safeName = rawName.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, "_").slice(0, 128) || "attachment.txt";
+    if (inferAudioMimeFromPath(safeName)) continue;
     const lowerName = safeName.toLowerCase();
     const dot = lowerName.lastIndexOf(".");
     const ext = dot > 0 && dot < lowerName.length - 1 ? lowerName.slice(dot + 1) : "";
@@ -206,10 +219,11 @@ export function extractDiscordAudioRef(attachments) {
   const list = typeof attachments.values === "function" ? [...attachments.values()] : Array.isArray(attachments) ? attachments : [];
   for (const item of list) {
     if (!item || typeof item !== "object") continue;
-    const mimeType = typeof item.contentType === "string" ? item.contentType.split(";")[0].trim().toLowerCase() : "";
-    if (!ALLOWED_AUDIO_MIMES.has(mimeType)) continue;
-    if (typeof item.size === "number" && item.size > MAX_IMAGE_BYTES) continue;
     const url = typeof item.url === "string" ? item.url : "";
+    const rawMime = typeof item.contentType === "string" ? item.contentType.split(";")[0].trim().toLowerCase() : "";
+    const mimeType = ALLOWED_AUDIO_MIMES.has(rawMime) ? rawMime : inferAudioMimeFromPath(item.name || url);
+    if (!mimeType || !ALLOWED_AUDIO_MIMES.has(mimeType)) continue;
+    if (typeof item.size === "number" && item.size > MAX_IMAGE_BYTES) continue;
     if (!isAllowedDiscordCdnUrl(url)) continue;
     const durationSeconds = typeof item.duration === "number" && Number.isFinite(item.duration) && item.duration > 0
       ? Math.trunc(item.duration)
@@ -218,6 +232,27 @@ export function extractDiscordAudioRef(attachments) {
     return { url, mimeType, ...(durationSeconds ? { durationSeconds } : {}) };
   }
   return undefined;
+}
+
+export function extractDiscordUnsupportedNotice(attachments, handledUrls) {
+  if (!attachments) return "";
+  const list = typeof attachments.values === "function" ? [...attachments.values()] : Array.isArray(attachments) ? attachments : [];
+  const notes = [];
+  for (const item of list) {
+    if (notes.length >= 3 || !item || typeof item !== "object") continue;
+    const url = typeof item.url === "string" ? item.url : "";
+    if (url && handledUrls.has(url)) continue;
+    const rawName = typeof item.name === "string" && item.name.trim()
+      ? item.name.trim()
+      : (url.split("?")[0].split("/").pop() || "file");
+    const safeName = rawName.replace(/[\u0000-\u001f\u007f<>:"/\\|?*[\]]/g, "_").slice(0, 64) || "file";
+    const rawMime = typeof item.contentType === "string" ? item.contentType.split(";")[0].trim().toLowerCase().slice(0, 48) : "";
+    const oversize = typeof item.size === "number" && item.size > MAX_FILE_BYTES;
+    notes.push(oversize ? `${safeName} (vượt giới hạn 5 MB)` : `${safeName}${rawMime ? ` (${rawMime})` : ""}`);
+  }
+  return notes.length
+    ? `[Tệp đính kèm chưa hỗ trợ đọc trực tiếp: ${notes.join(", ")}. Hiện bot hỗ trợ ảnh, văn bản/code, PDF, Word/Excel/PowerPoint, ZIP và âm thanh/thoại <= 5 MB.]`
+    : "";
 }
 
 export const loadDevVars = (env, devVarsPath = join(dirname(fileURLToPath(import.meta.url)), "..", ".dev.vars")) => {
@@ -476,6 +511,12 @@ export const startGateway = (env = process.env, {
     const ownImages = extractDiscordImageRefs(message.attachments, message.embeds);
     const ownFiles = extractDiscordFileRefs(message.attachments);
     const ownAudio = extractDiscordAudioRef(message.attachments);
+    const ownHandledUrls = new Set([
+      ...ownImages.map(i => i.url),
+      ...ownFiles.map(f => f.url),
+      ...(ownAudio?.url ? [ownAudio.url] : []),
+    ]);
+    const ownUnsupportedNotice = extractDiscordUnsupportedNotice(message.attachments, ownHandledUrls);
     const replyToMessageId = SNOWFLAKE_RE.test(String(message.reference?.messageId ?? ""))
       ? String(message.reference.messageId)
       : undefined;
@@ -484,6 +525,7 @@ export const startGateway = (env = process.env, {
       || (ownAudio ? "Nghe và trả lời tin nhắn thoại này giúp mình." : "")
       || (ownFiles.length ? "Đọc và phân tích nội dung tệp đính kèm này giúp mình." : "")
       || (ownImages.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "")
+      || (ownUnsupportedNotice ? "Kiểm tra tệp đính kèm này giúp mình." : "")
       || (isWakeWordTrigger ? message.content.trim() : "");
     if ((!immediatePrompt && !canInspectReply) || immediatePrompt.length > 4000) return;
     if (pending.size >= MAX_PENDING_DELIVERIES) {
@@ -511,6 +553,7 @@ export const startGateway = (env = process.env, {
         let files = ownFiles;
         let audio = ownAudio;
         let replyContextText;
+        let refUnsupportedNotice = "";
         if (canInspectReply) {
           const refMsg = await message.fetchReference().catch(() => null);
           if (refMsg) {
@@ -539,6 +582,12 @@ export const startGateway = (env = process.env, {
             if (!audio) {
               audio = extractDiscordAudioRef(refMsg.attachments);
             }
+            const refHandledUrls = new Set([
+              ...images.map(i => i.url),
+              ...files.map(f => f.url),
+              ...(audio?.url ? [audio.url] : []),
+            ]);
+            refUnsupportedNotice = extractDiscordUnsupportedNotice(refMsg.attachments, refHandledUrls);
             if (typeof refMsg.content === "string" && refMsg.content.trim() && String(refMsg.author?.id ?? "") !== botUserId) {
               const refAuthor = sanitizeSpeakerName(refMsg.member?.displayName || refMsg.author?.globalName || refMsg.author?.username || "");
               const cleanRef = refMsg.content.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").trim().slice(0, 1100);
@@ -548,10 +597,17 @@ export const startGateway = (env = process.env, {
             }
           }
         }
+        const unsupportedNote = ownUnsupportedNotice || refUnsupportedNotice;
+        if (unsupportedNote) {
+          replyContextText = replyContextText
+            ? `${replyContextText}\n${unsupportedNote}`.slice(0, 1200)
+            : unsupportedNote;
+        }
         const prompt = rawPrompt
           || (audio ? "Nghe và trả lời tin nhắn thoại này giúp mình." : "")
           || (files.length ? "Đọc và phân tích nội dung tệp đính kèm này giúp mình." : "")
           || (images.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "")
+          || (unsupportedNote ? "Kiểm tra tệp đính kèm này giúp mình." : "")
           || (replyContextText ? "Phân tích và trả lời nội dung tin nhắn được reply giúp mình." : "")
           || (isWakeWordTrigger ? message.content.trim() : "");
         if (!prompt || prompt.length > 4000) return;

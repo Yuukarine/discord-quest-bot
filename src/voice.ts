@@ -39,6 +39,17 @@ export function normalizeAudioMime(value: unknown): string | null {
   return ALLOWED_AUDIO_MIMES.has(base) ? base : null;
 }
 
+export function inferAudioMimeFromFilename(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const clean = value.split("?")[0].split("#")[0].trim().toLowerCase();
+  if (clean.endsWith(".ogg") || clean.endsWith(".oga") || clean.endsWith(".opus")) return "audio/ogg";
+  if (clean.endsWith(".mp3")) return "audio/mpeg";
+  if (clean.endsWith(".m4a")) return "audio/mp4";
+  if (clean.endsWith(".wav")) return "audio/wav";
+  if (clean.endsWith(".webm")) return "audio/webm";
+  return null;
+}
+
 export function isAllowedDiscordAudioUrl(value: unknown): value is string {
   if (typeof value !== "string" || value.length > 2048) return false;
   try {

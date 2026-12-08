@@ -147,10 +147,10 @@ describe('session backpressure, ordering and AI pause integration',()=>{
   expect(s.db.sqlite.prepare('SELECT * FROM ai_conversation_turns').all()).toHaveLength(0);expect(s.db.sqlite.prepare('SELECT * FROM ai_conversation_buttons').all()).toHaveLength(0);expect(s.db.sqlite.prepare('SELECT * FROM ai_conversation_locks').all()).toHaveLength(0);
   expect(await s.store.state(s.key)).not.toBeNull();
  });
- it('registers local schemas with correct guild/DM contexts only; no remote calls',()=>{
+ it('registers local schemas with DM-only admin contexts and zero guild commands; no remote calls',()=>{
   const global=commandDefinitions('global'),by=name=>global.find(x=>x.name===name);
-  expect(by('settings').contexts).toEqual([0]);expect(by('ai-control').contexts).toEqual([1]);expect(by('memory').contexts).toEqual([0,1]);
-  expect(commandDefinitions('guild').some(x=>x.name==='ai-control')).toBe(false);
+  expect(by('ai-control').contexts).toEqual([1]);expect(by('memory').contexts).toEqual([1]);expect(by('forget').contexts).toEqual([1]);
+  expect(commandDefinitions('guild')).toEqual([]);
  });
 });
 

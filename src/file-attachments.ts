@@ -40,6 +40,11 @@ const EXTENSIONLESS_TEXT_NAMES = new Set([
 ]);
 
 const ZIP_EXTENSIONS = new Set(["zip", "docx", "xlsx", "pptx", "odt", "epub"]);
+const PDF_EXTENSIONS = new Set(["pdf"]);
+const PDF_MIME_EXACT = new Set(["application/pdf", "application/x-pdf"]);
+const MAX_PDF_STREAMS = 60;
+const MAX_PDF_STREAM_UNCOMPRESSED_BYTES = 256 * 1024;
+const MAX_PDF_TOTAL_UNCOMPRESSED_BYTES = 1024 * 1024;
 
 const TEXT_MIME_EXACT = new Set([
   "application/json",
@@ -95,7 +100,7 @@ export interface FileAttachmentRef {
 
 export interface ExtractedFileResult {
   filename: string;
-  kind: "text" | "zip" | "office" | "unsupported";
+  kind: "text" | "zip" | "office" | "pdf" | "unsupported";
   content: string;
   byteLength: number;
   truncated?: boolean;
@@ -141,12 +146,20 @@ export function isZipFilenameOrMime(filename: string, mimeType?: string): boolea
   return ZIP_MIME_EXACT.has(baseMime);
 }
 
+export function isPdfFilenameOrMime(filename: string, mimeType?: string): boolean {
+  const ext = fileExtension(filename);
+  if (PDF_EXTENSIONS.has(ext)) return true;
+  const baseMime = (mimeType ?? "").split(";")[0].trim().toLowerCase();
+  return PDF_MIME_EXACT.has(baseMime);
+}
+
 export function isSupportedDocumentRef(filename: string, mimeType?: string): boolean {
   const baseMime = (mimeType ?? "").split(";")[0].trim().toLowerCase();
   // Exclude images (except SVG) and audio/video; vision.ts and voice.ts handle those.
   if (baseMime.startsWith("image/") && baseMime !== "image/svg+xml") return false;
   if (baseMime.startsWith("audio/") || baseMime.startsWith("video/")) return false;
   if (isZipFilenameOrMime(filename, baseMime)) return true;
+  if (isPdfFilenameOrMime(filename, baseMime)) return true;
   if (baseMime.startsWith("text/") || TEXT_MIME_EXACT.has(baseMime)) return true;
   const ext = fileExtension(filename);
   if (ext && TEXT_FILE_EXTENSIONS.has(ext)) return true;
@@ -197,6 +210,11 @@ function isZipMagic(bytes: Uint8Array): boolean {
     && ((bytes[2] === 0x03 && bytes[3] === 0x04)
       || (bytes[2] === 0x05 && bytes[3] === 0x06)
       || (bytes[2] === 0x07 && bytes[3] === 0x08));
+}
+
+function isPdfMagic(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 5
+    && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d;
 }
 
 export function looksBinaryBuffer(bytes: Uint8Array): boolean {
@@ -586,6 +604,245 @@ export async function parseZipAndExtract(
   };
 }
 
+async function inflateZlibBounded(compressed: Uint8Array, maxOutputBytes: number): Promise<Uint8Array> {
+  const tryFormat = async (format: "deflate" | "deflate-raw"): Promise<Uint8Array> => {
+    const ds = new DecompressionStream(format);
+    const writer = ds.writable.getWriter();
+    const writePromise = writer.write(new Uint8Array(compressed)).then(() => writer.close()).catch(() => undefined);
+    try {
+      const out = await readBoundedStream(ds.readable, maxOutputBytes);
+      await writePromise;
+      return out;
+    } catch (err) {
+      await writer.abort().catch(() => undefined);
+      throw err;
+    }
+  };
+  try {
+    return await tryFormat("deflate");
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("maximum allowed byte limit")) throw err;
+    return tryFormat("deflate-raw");
+  }
+}
+
+function indexOfAsciiBytes(haystack: Uint8Array, needle: string, fromIndex: number): number {
+  const nLen = needle.length;
+  const limit = haystack.byteLength - nLen;
+  outer: for (let i = Math.max(0, fromIndex); i <= limit; i++) {
+    for (let j = 0; j < nLen; j++) {
+      if (haystack[i + j] !== needle.charCodeAt(j)) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function decodePdfLiteralString(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    if (i + 1 >= raw.length) break;
+    const next = raw[++i];
+    if (next === "n") out += "\n";
+    else if (next === "r") out += "\r";
+    else if (next === "t") out += "\t";
+    else if (next === "b") out += "\b";
+    else if (next === "f") out += "\f";
+    else if (next === "(" || next === ")" || next === "\\") out += next;
+    else if (next === "\r" || next === "\n") {
+      if (next === "\r" && raw[i + 1] === "\n") i++;
+    } else if (next >= "0" && next <= "7") {
+      let oct = next;
+      for (let k = 0; k < 2 && i + 1 < raw.length && raw[i + 1] >= "0" && raw[i + 1] <= "7"; k++) {
+        oct += raw[++i];
+      }
+      const code = parseInt(oct, 8);
+      if (code >= 0x20 || code === 0x09 || code === 0x0a) out += String.fromCharCode(code);
+    } else {
+      out += next;
+    }
+  }
+  return out;
+}
+
+function decodePdfHexString(hexRaw: string): string {
+  const cleanHex = hexRaw.replace(/\s+/g, "");
+  if (!cleanHex || /[^0-9a-fA-F]/.test(cleanHex)) return "";
+  const padded = cleanHex.length % 2 === 1 ? `${cleanHex}0` : cleanHex;
+  const bytes = new Uint8Array(padded.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(padded.slice(i * 2, i * 2 + 2), 16);
+  }
+  // UTF-16BE with BOM (FE FF)
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    let out = "";
+    for (let i = 2; i + 1 < bytes.length; i += 2) {
+      const unit = (bytes[i] << 8) | bytes[i + 1];
+      if (unit >= 0x20 || unit === 0x09 || unit === 0x0a) out += String.fromCharCode(unit);
+    }
+    return out;
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b >= 0x20 || b === 0x09 || b === 0x0a) out += String.fromCharCode(b);
+  }
+  return out;
+}
+
+function extractTextFromPdfContentStream(latin1Stream: string): string {
+  const pieces: string[] = [];
+  const btBlocks = latin1Stream.match(/BT[\s\S]*?ET/g);
+  const blocks = btBlocks?.length ? btBlocks : [];
+  for (const block of blocks) {
+    let blockOut = "";
+    let i = 0;
+    while (i < block.length) {
+      const ch = block[i];
+      if (ch === "(") {
+        // Parse balanced PDF literal string
+        let depth = 1;
+        let raw = "";
+        i++;
+        while (i < block.length && depth > 0) {
+          const c = block[i];
+          if (c === "\\") {
+            raw += c;
+            if (i + 1 < block.length) raw += block[++i];
+          } else if (c === "(") {
+            depth++;
+            raw += c;
+          } else if (c === ")") {
+            depth--;
+            if (depth > 0) raw += c;
+          } else {
+            raw += c;
+          }
+          i++;
+        }
+        blockOut += decodePdfLiteralString(raw);
+        continue;
+      }
+      if (ch === "<" && block[i + 1] !== "<") {
+        const end = block.indexOf(">", i + 1);
+        if (end > i + 1) {
+          blockOut += decodePdfHexString(block.slice(i + 1, end));
+          i = end + 1;
+          continue;
+        }
+      }
+      if (ch === "T" && (block[i + 1] === "*" || block[i + 1] === "d" || block[i + 1] === "D")) {
+        if (blockOut && !blockOut.endsWith("\n") && !blockOut.endsWith(" ")) blockOut += "\n";
+        i += 2;
+        continue;
+      }
+      i++;
+    }
+    const cleaned = cleanText(blockOut).replace(/[ \t]{2,}/g, " ").trim();
+    if (cleaned) pieces.push(cleaned);
+  }
+  return pieces.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export async function parsePdfAndExtract(
+  bytes: Uint8Array,
+  filename: string,
+  maxChars = MAX_SINGLE_FILE_CHARS,
+): Promise<ExtractedFileResult> {
+  if (!isPdfMagic(bytes)) {
+    throw new Error("Invalid PDF magic header");
+  }
+  const latin1 = new TextDecoder("latin1");
+  const extractedSections: string[] = [];
+  let totalDecompressed = 0;
+  let usedChars = 0;
+  let streamsChecked = 0;
+  let truncated = false;
+  let pos = 0;
+
+  while (pos < bytes.byteLength && streamsChecked < MAX_PDF_STREAMS && usedChars < maxChars) {
+    const streamIdx = indexOfAsciiBytes(bytes, "stream", pos);
+    if (streamIdx < 0) break;
+    // Ensure "stream" is a standalone keyword (not "endstream" or inside another word)
+    const prevByte = streamIdx > 0 ? bytes[streamIdx - 1] : 0x20;
+    const afterKeyword = streamIdx + 6;
+    const isKeywordBoundary = prevByte === 0x0a || prevByte === 0x0d || prevByte === 0x20 || prevByte === 0x3e || prevByte === 0x09;
+    const hasEol = (afterKeyword < bytes.byteLength && bytes[afterKeyword] === 0x0a)
+      || (afterKeyword + 1 < bytes.byteLength && bytes[afterKeyword] === 0x0d && bytes[afterKeyword + 1] === 0x0a);
+    if (!isKeywordBoundary || !hasEol) {
+      pos = afterKeyword;
+      continue;
+    }
+    const dataStart = bytes[afterKeyword] === 0x0d ? afterKeyword + 2 : afterKeyword + 1;
+    const endIdx = indexOfAsciiBytes(bytes, "endstream", dataStart);
+    if (endIdx < 0) break;
+    pos = endIdx + 9;
+    streamsChecked++;
+
+    const dictStart = Math.max(0, streamIdx - 512);
+    const dictText = latin1.decode(bytes.subarray(dictStart, streamIdx));
+    if (/\/Subtype\s*\/Image\b/i.test(dictText)) continue;
+
+    let streamEnd = endIdx;
+    if (streamEnd > dataStart && bytes[streamEnd - 1] === 0x0a) streamEnd--;
+    if (streamEnd > dataStart && bytes[streamEnd - 1] === 0x0d) streamEnd--;
+    if (streamEnd <= dataStart) continue;
+
+    const rawSlice = bytes.subarray(dataStart, streamEnd);
+    let contentBytes: Uint8Array;
+    if (/\/FlateDecode\b/i.test(dictText)) {
+      const budgetLeft = Math.min(MAX_PDF_STREAM_UNCOMPRESSED_BYTES, MAX_PDF_TOTAL_UNCOMPRESSED_BYTES - totalDecompressed);
+      if (budgetLeft <= 0) {
+        truncated = true;
+        break;
+      }
+      try {
+        contentBytes = await inflateZlibBounded(rawSlice, budgetLeft);
+        totalDecompressed += contentBytes.byteLength;
+      } catch {
+        continue;
+      }
+    } else {
+      if (rawSlice.byteLength > MAX_PDF_STREAM_UNCOMPRESSED_BYTES) continue;
+      contentBytes = rawSlice;
+    }
+
+    const text = extractTextFromPdfContentStream(latin1.decode(contentBytes));
+    if (!text) continue;
+    const room = maxChars - usedChars;
+    if (text.length > room) {
+      extractedSections.push(`${text.slice(0, room)}\n[... đã cắt bớt nội dung PDF ...]`);
+      usedChars = maxChars;
+      truncated = true;
+      break;
+    }
+    extractedSections.push(text);
+    usedChars += text.length + 1;
+  }
+
+  const combined = extractedSections.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!combined) {
+    return {
+      filename,
+      kind: "pdf",
+      content: `[Tệp PDF ${filename} (${bytes.byteLength} bytes) có thể là ảnh scan hoặc font mã hóa tùy chỉnh nên chưa trích xuất được văn bản trực tiếp. Bạn hãy chụp ảnh trang cần đọc gửi cho Yuuka để phân tích bằng Vision.]`,
+      byteLength: bytes.byteLength,
+    };
+  }
+  return {
+    filename,
+    kind: "pdf",
+    content: combined,
+    byteLength: bytes.byteLength,
+    truncated,
+  };
+}
+
 async function resolveTelegramFileUrl(
   fileId: string,
   botToken: string,
@@ -667,11 +924,22 @@ export async function fetchAndExtractFiles(
           byteLength: bytes.byteLength,
         };
       }
+    } else if (isPdfMagic(bytes) || isPdfFilenameOrMime(safeName, ref.mimeType)) {
+      try {
+        item = await parsePdfAndExtract(bytes, safeName, perFileCharLimit);
+      } catch {
+        item = {
+          filename: safeName,
+          kind: "unsupported",
+          content: `[Không thể đọc tệp PDF ${safeName} — có thể tệp bị hỏng hoặc đặt mật khẩu bảo vệ.]`,
+          byteLength: bytes.byteLength,
+        };
+      }
     } else if (looksBinaryBuffer(bytes)) {
       item = {
         filename: safeName,
         kind: "unsupported",
-        content: `[Tệp ${safeName} (${bytes.byteLength} bytes) là tệp nhị phân không phải văn bản thuần hoặc ZIP nên bot không thể đọc nội dung trực tiếp.]`,
+        content: `[Tệp ${safeName} (${bytes.byteLength} bytes) là tệp nhị phân không phải văn bản thuần, PDF hoặc ZIP nên bot không thể đọc nội dung trực tiếp.]`,
         byteLength: bytes.byteLength,
       };
     } else {
@@ -700,7 +968,7 @@ export async function fetchAndExtractFiles(
 export function formatExtractedFilesForPrompt(files: ExtractedFileResult[]): string {
   if (!files.length) return "";
   const blocks = files.map((file, idx) => {
-    const label = file.kind === "zip" ? "ZIP" : file.kind === "office" ? "Tài liệu Office" : file.kind === "text" ? "Tệp văn bản" : "Tệp";
+    const label = file.kind === "zip" ? "ZIP" : file.kind === "office" ? "Tài liệu Office" : file.kind === "pdf" ? "Tài liệu PDF" : file.kind === "text" ? "Tệp văn bản" : "Tệp";
     return `=== TỆP ${idx + 1}: ${file.filename} (${label}, ${file.byteLength} bytes) ===\n${file.content}`;
   });
   return [

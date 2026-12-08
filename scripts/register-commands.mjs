@@ -4,79 +4,27 @@ import { loadDevVars } from '../gateway/discord-gateway.mjs';
 
 export function commandDefinitions(scope) {
   if (!['guild', 'global'].includes(scope)) throw new Error('REGISTER_SCOPE must be guild or global');
+  // Group/server chats intentionally have ZERO slash commands: users interact naturally via
+  // "Yuuka ...", @mention, or reply with auto-detected text/image/PDF/file/ZIP/voice/draw.
+  // All slash commands are strictly Owner & Manager tools inside private DM (contexts: [1]).
+  if (scope === 'guild') return [];
   return [
     { name: 'panel', description: 'Control panel của chủ bot (chỉ trong DM)' },
     { name: 'admin-panel', description: 'Panel quản lí theo quyền được chủ bot cấp (chỉ trong DM)' },
-    { name: 'settings', description: 'Panel AI/memory/kênh của server, dành cho owner hoặc quản lí bot' },
     { name: 'ai-control', description: 'Chủ bot tạm dừng/bật lại AI toàn bot trong DM; cần xác nhận' },
-    { name: 'dashboard', description: 'Thống kê vận hành không chứa nội dung chat; owner/quản lí bot' },
-    { name: 'forget', description: 'Xóa memory của bạn và bắt đầu hội thoại mới trong kênh này' },
-    { name: 'memory', description: 'Bật/tắt memory cá nhân trong kênh này (opt-in 24 giờ)', options: [
+    { name: 'dashboard', description: 'Thống kê vận hành không chứa nội dung chat (chỉ trong DM)' },
+    { name: 'status', description: 'Trạng thái bot, dành cho chủ bot / người quản lí trong DM' },
+    { name: 'memory', description: 'Bật/tắt memory cá nhân trong DM (opt-in 24 giờ)', options: [
       {name:'action',description:'Bật, tắt và xóa, hoặc xem trạng thái',type:3,required:true,choices:[
         {name:'Bật',value:'on'},{name:'Tắt và xóa',value:'off'},{name:'Trạng thái',value:'status'}
       ]}
     ] },
-    { name: 'quota', description: 'Xem quota AI hôm nay của server' },
-    { name: 'status', description: 'Trạng thái bot, dành cho người quản lí bot' },
-    { name: 'draw', description: 'Tạo và trả lời bằng hình ảnh AI (Workers AI Flux)', options: [
-      { name: 'prompt', description: 'Mô tả hình ảnh muốn tạo (tiếng Việt hoặc tiếng Anh)', type: 3, required: true, min_length: 3, max_length: 500 },
-    ] },
-    { name: 'summary', description: 'Tóm tắt ngắn gọn cuộc trò chuyện hiện tại trong trí nhớ', options: [
-      { name: 'focus', description: 'Trọng tâm muốn nhấn mạnh (tuỳ chọn)', type: 3, required: false, max_length: 300 },
-    ] },
-    { name: 'kb', description: 'Xem hoặc quản lý kho kiến thức/FAQ riêng của server', options: [
-      { name: 'list', description: 'Xem danh sách mục kiến thức hiện có của server', type: 1 },
-      { name: 'add', description: 'Thêm mục kiến thức/FAQ cho Yuuka tự tra cứu (Admin)', type: 1, options: [
-        { name: 'title', description: 'Tiêu đề ngắn gọn (tối đa 80 ký tự)', type: 3, required: true, max_length: 80 },
-        { name: 'content', description: 'Nội dung chi tiết (tối đa 1000 ký tự)', type: 3, required: true, max_length: 1000 },
-      ] },
-      { name: 'delete', description: 'Xóa một mục kiến thức theo ID (Admin)', type: 1, options: [
-        { name: 'id', description: 'ID mục kiến thức cần xóa', type: 4, required: true, min_value: 1, max_value: 999999999 },
-      ] },
-    ] },
-    { name: 'automod', description: 'Quản lí AutoMod; thay đổi luôn cần xác nhận', options: [
-      { name: 'action', description: 'Xem trạng thái, chuẩn bị bật hoặc tắt rule của bot', type: 3, required: true, choices: [
-        { name: 'Xem trạng thái', value: 'status' }, { name: 'Bật / cập nhật (xem trước)', value: 'setup' },
-        { name: 'Tắt rule (xem trước)', value: 'disable' },
-      ] },
-      { name: 'preset', description: 'Preset khi chọn setup', type: 3, choices: [
-        { name: 'Chặn spam mention', value: 'mentions' }, { name: 'Chặn từ khoá', value: 'keywords' },
-      ] },
-      { name: 'limit', description: 'Giới hạn mention 1–50; mặc định 5', type: 4, min_value: 1, max_value: 50 },
-      { name: 'keywords', description: '1–25 từ khoá, tối đa 60 ký tự mỗi mục, ngăn bởi dấu phẩy', type: 3, min_length: 1, max_length: 1500 },
-      { name: 'rule', description: 'Rule ID của bot cần tắt khi chọn disable', type: 3, min_length: 1, max_length: 20 },
-    ] },
-    { name: 'moderate', description: 'Thao tác quản trị do người xác nhận; không dùng AI', options: [
-      { name: 'timeout', description: 'Xem trước timeout thành viên', type: 1, options: [
-        { name: 'user', description: 'Thành viên đích', type: 6, required: true },
-        { name: 'minutes', description: 'Thời hạn 1–40320 phút (tối đa 28 ngày)', type: 4, required: true, min_value: 1, max_value: 40320 },
-      ] },
-      { name: 'untimeout', description: 'Xem trước gỡ timeout thành viên', type: 1, options: [
-        { name: 'user', description: 'Thành viên đích', type: 6, required: true },
-      ] },
-      { name: 'kick', description: 'Xem trước kick thành viên', type: 1, options: [
-        { name: 'user', description: 'Thành viên đích', type: 6, required: true },
-      ] },
-      { name: 'ban', description: 'Xem trước ban; không xoá lịch sử tin nhắn', type: 1, options: [
-        { name: 'user', description: 'Thành viên đích', type: 6, required: true },
-      ] },
-      { name: 'delete', description: 'Xem trước xoá đúng một tin nhắn theo ID', type: 1, options: [
-        { name: 'channel', description: 'Channel chứa tin nhắn trong server này', type: 7, required: true, channel_types: [0, 2, 5, 10, 11, 12, 13] },
-        { name: 'message', description: 'ID tin nhắn cần xoá', type: 3, required: true, min_length: 1, max_length: 20 },
-      ] },
-    ] },
-  ].map(command => {
-    if (scope !== 'global') return command;
-    const isDmAdmin = ['panel', 'admin-panel', 'ai-control'].includes(command.name);
-    const isGuildOnly = ['automod', 'moderate', 'settings', 'kb'].includes(command.name);
-    const isUserInstallable = ['draw', 'summary'].includes(command.name);
-    return {
-      ...command,
-      contexts: isDmAdmin ? [1] : isGuildOnly ? [0] : isUserInstallable ? [0, 1, 2] : [0, 1],
-      integration_types: isUserInstallable ? [0, 1] : [0],
-    };
-  })
-    .filter(command => scope !== 'guild' || !['panel', 'admin-panel', 'ai-control'].includes(command.name));
+    { name: 'forget', description: 'Xóa memory và bắt đầu hội thoại mới trong DM' },
+  ].map(command => ({
+    ...command,
+    contexts: [1],
+    integration_types: [0],
+  }));
 }
 
 /** Operational entry point. Importing definitions for tests never registers remotely. */

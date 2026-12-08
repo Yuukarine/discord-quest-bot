@@ -222,7 +222,7 @@ export async function sendTelegramChunk(
 }
 
 import type { AudioAttachmentRef } from "./voice";
-import { MAX_AUDIO_BYTES, MAX_AUDIO_DURATION_SECONDS, normalizeAudioMime } from "./voice";
+import { inferAudioMimeFromFilename, MAX_AUDIO_BYTES, MAX_AUDIO_DURATION_SECONDS, normalizeAudioMime } from "./voice";
 import { deleteKnowledgeEntry, listKnowledgeEntries, upsertKnowledgeEntry } from "./knowledge-base";
 import { hasCapability } from "./permissions";
 
@@ -363,13 +363,29 @@ interface TelegramDocument {
   file_size?: number;
 }
 
+interface TelegramSticker {
+  file_id?: string;
+  file_size?: number;
+  is_animated?: boolean;
+  is_video?: boolean;
+}
+
+interface TelegramVideoLike {
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
 interface TelegramMediaFields {
   text?: string;
   caption?: string;
   photo?: Array<{ file_id?: string; file_size?: number }>;
+  sticker?: TelegramSticker;
   document?: TelegramDocument;
   voice?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
   audio?: { file_id?: string; duration?: number; mime_type?: string; file_size?: number };
+  video?: TelegramVideoLike;
+  animation?: TelegramVideoLike;
 }
 
 interface TelegramUpdate {
@@ -436,15 +452,27 @@ function extractTelegramTargets(message: NonNullable<TelegramUpdate["message"]>)
 function extractSingleTelegramAudio(src: TelegramMediaFields | undefined): AudioAttachmentRef | undefined {
   if (!src) return undefined;
   const media = src.voice ?? src.audio;
-  if (!media || typeof media.file_id !== "string" || !/^[A-Za-z0-9_-]{8,200}$/.test(media.file_id)) return undefined;
-  if (typeof media.file_size === "number" && media.file_size > MAX_AUDIO_BYTES) return undefined;
-  if (typeof media.duration === "number" && media.duration > MAX_AUDIO_DURATION_SECONDS) return undefined;
-  const mimeType = normalizeAudioMime(media.mime_type) ?? "audio/ogg";
-  return {
-    telegramFileId: media.file_id,
-    mimeType,
-    ...(typeof media.duration === "number" && media.duration > 0 ? { durationSeconds: Math.trunc(media.duration) } : {}),
-  };
+  if (media && typeof media.file_id === "string" && /^[A-Za-z0-9_-]{8,200}$/.test(media.file_id)) {
+    if ((typeof media.file_size !== "number" || media.file_size <= MAX_AUDIO_BYTES)
+      && (typeof media.duration !== "number" || media.duration <= MAX_AUDIO_DURATION_SECONDS)) {
+      const mimeType = normalizeAudioMime(media.mime_type) ?? "audio/ogg";
+      return {
+        telegramFileId: media.file_id,
+        mimeType,
+        ...(typeof media.duration === "number" && media.duration > 0 ? { durationSeconds: Math.trunc(media.duration) } : {}),
+      };
+    }
+  }
+  const doc = src.document;
+  if (doc && typeof doc.file_id === "string" && /^[A-Za-z0-9_-]{8,200}$/.test(doc.file_id)) {
+    if (typeof doc.file_size !== "number" || doc.file_size <= MAX_AUDIO_BYTES) {
+      const mimeType = normalizeAudioMime(doc.mime_type) ?? inferAudioMimeFromFilename(doc.file_name);
+      if (mimeType) {
+        return { telegramFileId: doc.file_id, mimeType };
+      }
+    }
+  }
+  return undefined;
 }
 
 function extractTelegramAudioRef(message: NonNullable<TelegramUpdate["message"]>): AudioAttachmentRef | undefined {
@@ -467,6 +495,11 @@ function extractTelegramPhotoRefs(message: NonNullable<TelegramUpdate["message"]
       const best = candidates.at(-1);
       if (best?.file_id) addRef(best.file_id, "image/jpeg");
     }
+    const sticker = src.sticker;
+    if (sticker?.file_id && !sticker.is_animated && !sticker.is_video
+      && (sticker.file_size === undefined || sticker.file_size <= 4 * 1024 * 1024)) {
+      addRef(sticker.file_id, "image/webp");
+    }
     const doc = src.document;
     if (doc?.file_id && (doc.file_size === undefined || doc.file_size <= 4 * 1024 * 1024)) {
       const imgMime = normalizeImageMime(doc.mime_type) ?? inferImageMimeFromFilename(doc.file_name);
@@ -485,8 +518,9 @@ function extractTelegramFileRefs(message: NonNullable<TelegramUpdate["message"]>
     if (!doc || out.length >= MAX_FILES_PER_REQUEST) return;
     if (typeof doc.file_id !== "string" || !/^[A-Za-z0-9_-]{8,200}$/.test(doc.file_id) || seen.has(doc.file_id)) return;
     if (typeof doc.file_size === "number" && doc.file_size > MAX_FILE_BYTES) return;
-    // Skip uncompressed image documents (handled by extractTelegramPhotoRefs)
+    // Skip uncompressed image or audio documents (handled by Vision / Whisper)
     if (normalizeImageMime(doc.mime_type) || inferImageMimeFromFilename(doc.file_name)) return;
+    if (normalizeAudioMime(doc.mime_type) || inferAudioMimeFromFilename(doc.file_name)) return;
     const filename = sanitizeFilename(doc.file_name ?? "document.txt");
     const mimeType = typeof doc.mime_type === "string" ? doc.mime_type.split(";")[0].trim().toLowerCase().slice(0, 128) : undefined;
     if (!isSupportedDocumentRef(filename, mimeType)) return;
@@ -503,17 +537,52 @@ function extractTelegramFileRefs(message: NonNullable<TelegramUpdate["message"]>
   return out;
 }
 
+function extractTelegramUnsupportedNotice(
+  message: NonNullable<TelegramUpdate["message"]>,
+  handledIds: Set<string>,
+): string | undefined {
+  const notes: string[] = [];
+  const inspect = (src: TelegramMediaFields | undefined) => {
+    if (!src || notes.length >= 3) return;
+    const doc = src.document;
+    if (doc && (!doc.file_id || !handledIds.has(doc.file_id))) {
+      const name = sanitizeFilename(doc.file_name ?? "file").replace(/[\[\]]/g, "_").slice(0, 64);
+      const mime = typeof doc.mime_type === "string" ? doc.mime_type.split(";")[0].trim().toLowerCase().slice(0, 48) : "";
+      const oversize = typeof doc.file_size === "number" && doc.file_size > MAX_FILE_BYTES;
+      notes.push(oversize ? `${name} (vượt giới hạn 5 MB)` : `${name}${mime ? ` (${mime})` : ""}`);
+    }
+    const vid = src.video ?? src.animation;
+    if (vid && notes.length < 3) {
+      const name = sanitizeFilename(vid.file_name ?? (src.video ? "video.mp4" : "animation.mp4")).replace(/[\[\]]/g, "_").slice(0, 64);
+      notes.push(`${name} (${vid.mime_type || "video"})`);
+    }
+  };
+  inspect(message);
+  inspect(message.reply_to_message);
+  return notes.length
+    ? `[Tệp đính kèm chưa hỗ trợ đọc trực tiếp: ${notes.join(", ")}. Hiện bot hỗ trợ ảnh, sticker tĩnh, văn bản/code, PDF, Word/Excel/PowerPoint, ZIP và âm thanh/thoại <= 5 MB.]`
+    : undefined;
+}
+
 function extractTelegramReplyContextText(message: NonNullable<TelegramUpdate["message"]>, botUsername?: string): string | undefined {
   const reply = message.reply_to_message;
-  if (!reply) return undefined;
   const botNorm = botUsername?.replace(/^@/, "").toLowerCase();
-  if (reply.from?.is_bot && (!botNorm || reply.from.username?.toLowerCase() === botNorm)) {
-    return undefined;
+  let quote: string | undefined;
+  if (reply && !(reply.from?.is_bot && (!botNorm || reply.from.username?.toLowerCase() === botNorm))) {
+    const raw = (reply.text ?? reply.caption ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").trim().slice(0, 1000);
+    if (raw) {
+      const who = telegramSpeakerName(reply.from);
+      quote = who ? `${who}: ${raw}` : raw;
+    }
   }
-  const raw = (reply.text ?? reply.caption ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").trim().slice(0, 1100);
-  if (!raw) return undefined;
-  const who = telegramSpeakerName(reply.from);
-  return who ? `${who}: ${raw}` : raw;
+  const handledIds = new Set<string>([
+    ...extractTelegramPhotoRefs(message).map(i => i.telegramFileId ?? ""),
+    ...extractTelegramFileRefs(message).map(f => f.telegramFileId ?? ""),
+    extractTelegramAudioRef(message)?.telegramFileId ?? "",
+  ].filter(Boolean));
+  const unsupported = extractTelegramUnsupportedNotice(message, handledIds);
+  if (quote && unsupported) return `${quote}\n${unsupported}`.slice(0, 1200);
+  return quote ?? unsupported;
 }
 
 const TG_WAKE_WORD_LEADING_RE = /^(?:(?:ê|này|nè|nầy|hey|hi|hello|alo|chào|ơi)\s+)?yuuka(?:\s+(?:ơi|à|nhé|nha))?(?:$|[\s,:;!?.]+(?:\s*[-–—]\s*)?|\s+[-–—]\s*)([\s\S]*)$/iu;
@@ -554,13 +623,13 @@ function extractTelegramPrompt(message: NonNullable<TelegramUpdate["message"]>, 
       : hasPhoto
         ? "Mô tả hoặc phân tích hình ảnh này giúp mình."
         : hasReplyText
-          ? "Phân tích và trả lời nội dung tin nhắn được reply giúp mình."
+          ? "Phân tích và trả lời nội dung tin nhắn hoặc tệp đính kèm giúp mình."
           : null;
   if (isDM) {
     if (!raw) return mediaFallback;
     return raw;
   }
-  // Group chat: trigger via @BotUsername mention, direct reply to bot, or "Yuuka ..." wake-word (no tag/reply needed).
+  // Group chat: zero slash commands; trigger naturally via @BotUsername mention, direct reply to bot, or "Yuuka ..." wake-word.
   if (botUsername) {
     const escaped = botUsername.replace(/^@/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const mention = new RegExp(`@${escaped}\\b`, "i");
@@ -586,21 +655,15 @@ function telegramSpeakerName(from?: NonNullable<TelegramUpdate["message"]>["from
   return safe || undefined;
 }
 
+/** Strictly DM-only Owner & Manager commands. Group chats have ZERO slash commands. */
 export const TELEGRAM_COMMANDS = [
-  { command: "draw", description: "Tạo và trả lời bằng hình ảnh AI (Workers AI Flux)" },
-  { command: "summary", description: "Tóm tắt cuộc trò chuyện hiện tại trong trí nhớ" },
-  { command: "kb", description: "Xem hoặc quản lý kho kiến thức/FAQ riêng của nhóm" },
-  { command: "settings", description: "Cài đặt AI, trí nhớ, đọc ảnh & tệp code cho nhóm" },
-  { command: "dashboard", description: "Xem báo cáo hoạt động 48 giờ" },
-  { command: "memory", description: "Bật/tắt trí nhớ 24 giờ cho bạn (on/off/status)" },
-  { command: "forget", description: "Xóa trí nhớ & bắt đầu cuộc trò chuyện mới" },
-  { command: "quota", description: "Xem số lượt hỏi AI còn lại hôm nay của nhóm" },
-  { command: "status", description: "Kiểm tra tình trạng bot (Chủ bot / Quản trị viên)" },
   { command: "panel", description: "Mở ứng dụng & bảng quản lý Telegram (Chủ bot)" },
   { command: "admin_panel", description: "Mở ứng dụng quản lý dành cho Quản trị viên" },
   { command: "ai_control", description: "Tạm dừng hoặc bật lại AI trên Telegram" },
-  { command: "clean", description: "Dọn tin nhắn gần đây của bot trong nhóm" },
-  { command: "moderate", description: "Quản lý thành viên nhóm (tắt tiếng, mời ra, chặn, xóa tin)" },
+  { command: "dashboard", description: "Xem báo cáo hoạt động 48 giờ" },
+  { command: "status", description: "Kiểm tra tình trạng bot (Chủ bot / Quản trị viên)" },
+  { command: "memory", description: "Bật/tắt trí nhớ 24 giờ trong DM (on/off/status)" },
+  { command: "forget", description: "Xóa trí nhớ & bắt đầu hội thoại mới trong DM" },
 ] as const;
 
 export async function handleTelegramSetup(
@@ -636,13 +699,11 @@ export async function handleTelegramSetup(
     await tgJson("setMyShortDescription", {
       short_description: "Gọi 'Yuuka ...', tag hoặc reply để trò chuyện.",
     });
-    const dmOnly = new Set(["panel", "admin_panel", "ai_control"]);
-    const groupOnly = new Set(["settings", "clean", "moderate", "kb"]);
-    const groupCommands = TELEGRAM_COMMANDS.filter(c => !dmOnly.has(c.command));
-    const privateCommands = TELEGRAM_COMMANDS.filter(c => !groupOnly.has(c.command));
-    await tgJson("setMyCommands", { commands: TELEGRAM_COMMANDS });
-    await tgJson("setMyCommands", { commands: groupCommands, scope: { type: "all_group_chats" } });
-    await tgJson("setMyCommands", { commands: privateCommands, scope: { type: "all_private_chats" } });
+    // Zero slash commands in group chats or default scope; register admin/owner commands strictly in private DM.
+    await tgJson("deleteMyCommands", {});
+    await tgJson("deleteMyCommands", { scope: { type: "all_group_chats" } });
+    await tgJson("deleteMyCommands", { scope: { type: "all_chat_administrators" } });
+    await tgJson("setMyCommands", { commands: TELEGRAM_COMMANDS, scope: { type: "all_private_chats" } });
     await tgJson("setWebhook", {
       url: webhookUrl,
       secret_token: env.TELEGRAM_WEBHOOK_SECRET,
@@ -916,6 +977,13 @@ export async function handleTelegramWebhook(
     }
     if (writes.length) await Promise.allSettled(writes);
   };
+  // Group chats intentionally accept ZERO slash commands: users interact naturally via
+  // @mention, reply, or "Yuuka ..." wake-word with auto-detected media/files/intent.
+  // All slash commands are strictly Owner & Manager tools inside private DM.
+  if (!isDM && command) {
+    return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+  }
+
   if (command) await captureDirectoryLabels();
 
   if (command && ["start", "help", "ask", "ping", "profile"].includes(command)) {

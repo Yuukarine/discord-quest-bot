@@ -193,38 +193,52 @@ describe("Telegram full Discord-parity features", () => {
     expect((await getManagerProfile(env.LLM_USAGE_DB, "tg:2002")).allowedScopes).toEqual(["tg:-100555"]);
   });
 
-  it("enforces group /settings draft panel with CAS Save, Telegram-only /ai_control emergency pause (Manager pause-only), and /dashboard", async () => {
+  it("blocks slash commands in Telegram groups via webhook while preserving DM /ai_control, /dashboard, and handleTgExtendedCommand RBAC/CAS controls", async () => {
     const env = makeEnv();
     seedTgManager(env, "2002", "custom", ["manage_guild_memory", "view_dashboard", "emergency_pause_global"], ["tg:-100555"]);
     const rec = createRecorder();
     const handler = createHandler({ fetch: rec.fetcher });
 
-    // Manager opens /settings in allowed group -100555 -> can toggle Memory & Shared Context, NOT AI!
-    await handler(postUpdate({
-      update_id: 1,
-      message: { message_id: 20, from: { id: 2002, is_bot: false }, chat: { id: -100555, type: "supergroup", title: "Nhóm Kỹ Thuật" }, text: "/settings" },
-    }), env, ctx);
-    const sView = rec.lastView();
-    const btns = rec.allButtons(sView);
+    // Group slash commands are silently ignored by the webhook (zero commands in group chats!)
+    for (const [idx, cmd] of ["/settings", "/dashboard", "/clean 5", "/moderate mute 3003 15", "/kb list", "/draw cat"].entries()) {
+      const res = await handler(postUpdate({
+        update_id: 1 + idx,
+        message: { message_id: 20 + idx, from: { id: 2002, is_bot: false }, chat: { id: -100555, type: "supergroup", title: "Nhóm Kỹ Thuật" }, text: cmd },
+      }), env, ctx);
+      expect(res.status).toBe(200);
+    }
+    expect(rec.calls).toHaveLength(0);
+    expect(env.LLM_QUEUE.send).not.toHaveBeenCalled();
+
+    // Underlying settings draft + CAS Save panel helper still enforces granular capabilities when invoked directly
+    const { handleTgExtendedCommand } = await import("../src/telegram-panel");
+    const sView = await handleTgExtendedCommand("settings", "", {
+      env,
+      userId: "2002",
+      chatId: "-100555",
+      scope: "tg:-100555",
+      isDM: false,
+      appOrigin: "https://worker.test",
+      fetcher: rec.fetcher,
+    });
+    const btns = rec.allButtons({ reply_markup: sView?.replyMarkup });
     expect(btns.some(b => b.callback_data?.startsWith("tgset:a:"))).toBe(false); // no manage_guild_ai
     const memBtn = btns.find(b => b.callback_data?.startsWith("tgset:m:"));
     expect(memBtn).toBeTruthy();
-    // Group title auto-captured into bot_directory_labels
-    expect(env.LLM_USAGE_DB.sqlite.prepare("SELECT display_name FROM bot_directory_labels WHERE entity_id = 'tg:-100555'").get().display_name).toBe("Nhóm Kỹ Thuật");
 
-    // Toggle Memory on -> Toggle Shared Context on -> Save
+    // Toggle Memory on -> Toggle Shared Context on -> Save via callback
     await handler(postUpdate({
-      update_id: 2,
+      update_id: 10,
       callback_query: { id: "s1", from: { id: 2002, is_bot: false }, message: { message_id: 501, chat: { id: -100555, type: "supergroup" } }, data: memBtn.callback_data },
     }), env, ctx);
     const sharedBtn = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgset:h:"));
     await handler(postUpdate({
-      update_id: 3,
+      update_id: 11,
       callback_query: { id: "s2", from: { id: 2002, is_bot: false }, message: { message_id: 501, chat: { id: -100555, type: "supergroup" } }, data: sharedBtn.callback_data },
     }), env, ctx);
     const saveBtn = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgset:s:"));
     await handler(postUpdate({
-      update_id: 4,
+      update_id: 12,
       callback_query: { id: "s3", from: { id: 2002, is_bot: false }, message: { message_id: 501, chat: { id: -100555, type: "supergroup" } }, data: saveBtn.callback_data },
     }), env, ctx);
 
@@ -232,32 +246,42 @@ describe("Telegram full Discord-parity features", () => {
     expect(pol.memoryEnabled).toBe(true);
     expect(pol.sharedContextMode).toBe("reply_and_thread");
 
-    // Denied on out-of-scope group -100999
-    await handler(postUpdate({
-      update_id: 5,
-      message: { message_id: 21, from: { id: 2002, is_bot: false }, chat: { id: -100999, type: "supergroup" }, text: "/settings" },
-    }), env, ctx);
-    expect(rec.lastView().text).toContain("Chỉ Chủ bot");
+    // Out-of-scope group denied in panel helper
+    const deniedView = await handleTgExtendedCommand("settings", "", {
+      env,
+      userId: "2002",
+      chatId: "-100999",
+      scope: "tg:-100999",
+      isDM: false,
+      appOrigin: "https://worker.test",
+      fetcher: rec.fetcher,
+    });
+    expect(deniedView?.text).toContain("Chỉ Chủ bot");
 
-    // /dashboard works in allowed group -100555
+    // /dashboard in DM is Owner-only (Manager uses /admin_panel for scoped groups)
     await handler(postUpdate({
-      update_id: 6,
-      message: { message_id: 22, from: { id: 2002, is_bot: false }, chat: { id: -100555, type: "supergroup" }, text: "/dashboard" },
+      update_id: 13,
+      message: { message_id: 22, from: { id: 2002, is_bot: false }, chat: { id: 2002, type: "private" }, text: "/dashboard" },
     }), env, ctx);
-    expect(rec.lastView().text).toContain("Báo cáo hoạt động 48 giờ");
+    expect(rec.lastView().text).toContain("chỉ dành cho Chủ bot");
+    await handler(postUpdate({
+      update_id: 18,
+      message: { message_id: 24, from: { id: 1001, is_bot: false }, chat: { id: 1001, type: "private" }, text: "/dashboard" },
+    }), env, ctx);
+    expect(rec.lastView().text).toContain("Báo cáo Telegram 48 giờ");
 
     // /ai_control in DM: Manager with emergency_pause_global can pause Telegram ONLY, CANNOT resume, and Discord stays ON!
     await handler(postUpdate({
-      update_id: 7,
+      update_id: 14,
       message: { message_id: 23, from: { id: 2002, is_bot: false }, chat: { id: 2002, type: "private" }, text: "/ai_control" },
     }), env, ctx);
     await handler(postUpdate({
-      update_id: 8,
+      update_id: 15,
       callback_query: { id: "ai1", from: { id: 2002, is_bot: false }, message: { message_id: 506, chat: { id: 2002, type: "private" } }, data: "tgai:p" },
     }), env, ctx);
     const aiConfirm = rec.allButtons(rec.lastView()).find(b => b.callback_data?.startsWith("tgai:c:"));
     await handler(postUpdate({
-      update_id: 9,
+      update_id: 16,
       callback_query: { id: "ai2", from: { id: 2002, is_bot: false }, message: { message_id: 506, chat: { id: 2002, type: "private" } }, data: aiConfirm.callback_data },
     }), env, ctx);
     expect((await getExtendedAIPolicy(env.LLM_USAGE_DB, { isDM: true, platform: "telegram" })).allowed).toBe(false);
@@ -265,13 +289,13 @@ describe("Telegram full Discord-parity features", () => {
 
     // Manager tries to resume -> blocked!
     await handler(postUpdate({
-      update_id: 10,
+      update_id: 17,
       callback_query: { id: "ai3", from: { id: 2002, is_bot: false }, message: { message_id: 506, chat: { id: 2002, type: "private" } }, data: "tgai:r" },
     }), env, ctx);
     expect((await getExtendedAIPolicy(env.LLM_USAGE_DB, { isDM: true, platform: "telegram" })).allowed).toBe(false);
   });
 
-  it("supports confirmed bot-only /clean, dual-party confirmed /moderate, confirmed /broadcast, and inline conversation forget button", async () => {
+  it("supports confirmed bot-only clean, dual-party confirmed moderate, DM /broadcast, and inline conversation forget button", async () => {
     const env = makeEnv();
     seedTgManager(env, "2002", "moderator", [...MANAGER_PRESETS.moderator], ["tg:-100555"]);
     env.LLM_USAGE_DB.sqlite.prepare("INSERT INTO bot_ai_settings(scope_id, ai_enabled, memory_enabled) VALUES ('tg:-100555', 1, 1)").run();
@@ -292,13 +316,19 @@ describe("Telegram full Discord-parity features", () => {
       return null;
     });
     const handler = createHandler({ fetch: rec.fetcher });
+    const { handleTgExtendedCommand } = await import("../src/telegram-panel");
 
-    // 1. Confirmed /clean 5 -> deletes ONLY bot messages 801 & 803 (never user message 802!)
-    await handler(postUpdate({
-      update_id: 1,
-      message: { message_id: 30, from: { id: 2002, is_bot: false }, chat: { id: -100555, type: "supergroup" }, text: "/clean 5" },
-    }), env, ctx);
-    const cleanConfirm = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgclean:c:"));
+    // 1. Confirmed clean 5 (panel helper + callback) -> deletes ONLY bot messages 801 & 803 (never user message 802!)
+    const cleanView = await handleTgExtendedCommand("clean", "5", {
+      env,
+      userId: "2002",
+      chatId: "-100555",
+      scope: "tg:-100555",
+      isDM: false,
+      appOrigin: "https://worker.test",
+      fetcher: rec.fetcher,
+    });
+    const cleanConfirm = rec.allButtons({ reply_markup: cleanView?.replyMarkup }).find(b => b.callback_data.startsWith("tgclean:c:"));
     await handler(postUpdate({
       update_id: 2,
       callback_query: { id: "cl1", from: { id: 2002, is_bot: false }, message: { message_id: 501, chat: { id: -100555, type: "supergroup" } }, data: cleanConfirm.callback_data },
@@ -306,12 +336,17 @@ describe("Telegram full Discord-parity features", () => {
     const deletedIds = rec.calls.filter(c => c.method === "deleteMessage").map(c => c.body.message_id).sort();
     expect(deletedIds).toEqual([801, 803]);
 
-    // 2. Confirmed /moderate mute 3003 15 -> dual-party getChatMember + preview + confirm -> restrictChatMember + audit
-    await handler(postUpdate({
-      update_id: 3,
-      message: { message_id: 31, from: { id: 2002, is_bot: false }, chat: { id: -100555, type: "supergroup" }, text: "/moderate mute 3003 15" },
-    }), env, ctx);
-    const modConfirm = rec.allButtons(rec.lastView()).find(b => b.callback_data.startsWith("tgmod:c:"));
+    // 2. Confirmed moderate mute 3003 15 (panel helper + callback) -> dual-party getChatMember + preview + confirm -> restrictChatMember + audit
+    const modView = await handleTgExtendedCommand("moderate", "mute 3003 15", {
+      env,
+      userId: "2002",
+      chatId: "-100555",
+      scope: "tg:-100555",
+      isDM: false,
+      appOrigin: "https://worker.test",
+      fetcher: rec.fetcher,
+    });
+    const modConfirm = rec.allButtons({ reply_markup: modView?.replyMarkup }).find(b => b.callback_data.startsWith("tgmod:c:"));
     expect(modConfirm).toBeTruthy();
     await handler(postUpdate({
       update_id: 4,
@@ -320,7 +355,7 @@ describe("Telegram full Discord-parity features", () => {
     expect(rec.calls.some(c => c.method === "restrictChatMember" && c.body.user_id === 3003)).toBe(true);
     expect(env.LLM_USAGE_DB.sqlite.prepare("SELECT status FROM bot_guild_audit WHERE action = 'tg_mod_mute'").get().status).toBe("completed");
 
-    // 3. Confirmed /broadcast tg:-100555 Xin chào (Manager allowed on tg:-100555, denied 'all')
+    // 3. Confirmed DM /broadcast tg:-100555 Xin chào (Manager allowed on tg:-100555, denied 'all')
     await handler(postUpdate({
       update_id: 5,
       message: { message_id: 32, from: { id: 2002, is_bot: false }, chat: { id: 2002, type: "private" }, text: "/broadcast all Hello" },
