@@ -141,6 +141,24 @@ export async function removeMessageReaction(channelId: string, messageId: string
   } catch { /* cosmetic only */ }
 }
 
+/** Best-effort typing indicator refresh during heavy attachment/LLM phases. */
+export async function sendChannelTyping(
+  channelId: string,
+  token: string | undefined,
+  fetcher: typeof fetch,
+): Promise<void> {
+  if (!token || !/^\d{1,20}$/.test(channelId)) return;
+  try {
+    const res = await fetcher(`https://discord.com/api/v10/channels/${channelId}/typing`, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(4_000),
+      headers: { Authorization: `Bot ${token}` },
+    });
+    await res.body?.cancel().catch(() => undefined);
+  } catch { /* cosmetic only */ }
+}
+
 /** Edit a previously deferred private admin response; only native handler payloads reach this function. */
 export async function editWebhookPayload(applicationId: string, interactionToken: string, payload: Record<string, unknown>, fetcher: typeof fetch): Promise<void> {
   if (!/^\d{1,20}$/.test(applicationId) || !interactionToken || interactionToken.length > 512) throw new Error("Invalid interaction reply target");

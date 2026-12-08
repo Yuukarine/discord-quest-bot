@@ -9,7 +9,7 @@ import {
   type CodeAttachment,
 } from "./code-attachments";
 import type { ConversationTurn, LLMImagePart, LLMProvider, ProviderConfig, ToolMessageTurn } from "./llm";
-import { DELIVERY_DEADLINE_MS, removeMessageReaction, sendChannelChunk, sendWebhookChunk } from "./discord-rest";
+import { DELIVERY_DEADLINE_MS, removeMessageReaction, sendChannelChunk, sendChannelTyping, sendWebhookChunk } from "./discord-rest";
 import { splitDiscordContent } from "./discord-content";
 import { RequestBudget } from "./request-budget";
 import { REFUSAL, redactSecrets, type ChatContext } from "./safety";
@@ -20,7 +20,7 @@ import {
   type StreamChunkerOptions,
 } from "./stream-chunker";
 import { userTier, type PermissionConfig } from "./permissions";
-import { sendTelegramChunk, sendTelegramDraft, setTelegramReaction, telegramUserTier, type TelegramConfig } from "./telegram";
+import { sendTelegramChatAction, sendTelegramChunk, sendTelegramDraft, setTelegramReaction, telegramUserTier, type TelegramConfig } from "./telegram";
 import { fetchValidatedImages, type ImageAttachmentRef } from "./vision";
 import { transcribeValidatedAudio, type AudioAttachmentRef, type WorkersAIBinding } from "./voice";
 import {
@@ -411,6 +411,41 @@ export async function handleLLMQueueMessage(
               ? `${YUUKA_SYSTEM_PROMPT}\n\n${QUEUED_DURING_PREVIOUS_TURN_ADDENDUM}`
               : undefined;
 
+            const tgDraftId = platform === "telegram"
+              ? ((parseInt(job.requestKey.slice(0, 8), 16) & 0x7fffffff) || 1)
+              : 0;
+            let tgDraftFailed = false;
+            const isHeavyTask = Boolean(job.files?.length || job.images?.length || job.audio || job.drawMode);
+            const notifyHeavyProgress = async (statusText: string, tgAction: "typing" | "upload_photo" = "typing"): Promise<void> => {
+              if (!isHeavyTask || !job.channelId) return;
+              if (platform === "telegram") {
+                const ops: Array<Promise<unknown>> = [
+                  sendTelegramChatAction(job.channelId, tgAction, env.TELEGRAM_BOT_TOKEN, fetcher, { threadId: job.threadId }),
+                ];
+                if (!tgDraftFailed && tgDraftId > 0) {
+                  ops.push(
+                    sendTelegramDraft(job.channelId, tgDraftId, statusText, env.TELEGRAM_BOT_TOKEN, fetcher, {
+                      threadId: job.threadId,
+                    }).then(ok => { if (!ok) tgDraftFailed = true; }),
+                  );
+                }
+                await Promise.allSettled(ops);
+              } else if (!job.interactionToken) {
+                await sendChannelTyping(job.channelId, env.DISCORD_BOT_TOKEN, fetcher);
+              }
+            };
+
+            if (job.drawMode) {
+              await notifyHeavyProgress("🎨 Đang tạo hình ảnh AI theo yêu cầu của bạn...", "upload_photo");
+            } else if (job.files?.length) {
+              const names = job.files.map(f => f.filename).slice(0, 3).join(", ");
+              await notifyHeavyProgress(`📂 Đang tải và đọc tệp ${names}...`);
+            } else if (job.audio) {
+              await notifyHeavyProgress("🎙️ Đang nghe và chép lời tin nhắn thoại...");
+            } else if (job.images?.length && policy.visionEnabled) {
+              await notifyHeavyProgress("🖼️ Đang tải và xem hình ảnh đính kèm...");
+            }
+
             let resolvedImages: LLMImagePart[] = [];
             let extractedFiles: ExtractedFileResult[] = [];
             let audioTranscript: string | undefined;
@@ -471,6 +506,9 @@ export async function handleLLMQueueMessage(
                   effectivePrompt = `${effectivePrompt}\n[Hệ thống: không tải được hình ảnh đính kèm để phân tích.]`;
                 }
               }
+            }
+            if (!job.drawMode && (extractedFiles.length > 0 || resolvedImages.length > 0 || audioTranscript)) {
+              await notifyHeavyProgress("🧠 Đã đọc xong dữ liệu đính kèm, đang phân tích và soạn câu trả lời...");
             }
             rememberedPrompt = buildRememberedUserPrompt(job, env, {
               extractedFiles,
@@ -1040,12 +1078,8 @@ export async function handleLLMQueueMessage(
                 }
               };
 
-              const tgDraftId = platform === "telegram"
-                ? ((parseInt(job.requestKey.slice(0, 8), 16) & 0x7fffffff) || 1)
-                : 0;
               let tgDraftBuf = "";
               let tgDraftLastAt = 0;
-              let tgDraftFailed = false;
 
               const maybeSendTelegramDraft = async (deltaText: string): Promise<void> => {
                 if (platform !== "telegram" || tgDraftFailed || !job.channelId || sentCount > 0 || getStop()) return;

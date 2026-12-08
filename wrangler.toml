@@ -17,7 +17,7 @@ queue = "discord-vietapi-llm"
 max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 12
-max_concurrency = 10
+max_concurrency = 20
 
 [ai]
 binding = "AI"
@@ -47,7 +47,7 @@ queue = "discord-vietapi-llm-staging"
 max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 12
-max_concurrency = 10
+max_concurrency = 20
 
 [env.staging.vars]
 LLM_BASE_URL = "https://api.vilao.ai/v1"

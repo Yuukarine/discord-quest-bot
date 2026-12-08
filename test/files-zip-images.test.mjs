@@ -843,4 +843,123 @@ describe("Normal files, ZIP/Office extraction, replied-to media, and image repli
     const turns = env.LLM_USAGE_DB.sqlite.prepare("SELECT * FROM ai_conversation_turns").all();
     expect(turns).toHaveLength(0);
   });
+
+  it("F11: Heavy tasks emit live Telegram sendMessageDraft + typing refreshes and Discord channel typing refreshes, and wrangler.toml sets max_concurrency = 20", async () => {
+    const { readFileSync } = await import("node:fs");
+    const wranglerText = readFileSync("wrangler.toml", "utf8");
+    const concurrencyMatches = [...wranglerText.matchAll(/max_concurrency\s*=\s*(\d+)/g)].map(m => Number(m[1]));
+    expect(concurrencyMatches).toEqual([20, 20]);
+
+    const zipBytes = await buildZip([
+      { name: "app.ts", content: "export const ok = true;\n", deflate: true },
+    ]);
+
+    // 1. Telegram heavy ZIP job -> live sendMessageDraft transitions from loading -> analyzing -> streamed content on same draft_id
+    const envTg = makeEnv();
+    const budgetTg = new RequestBudget(envTg.LLM_USAGE_DB);
+    const reqKeyTg = "11223344556677889900aabbccddeeff";
+    await budgetTg.admit(reqKeyTg, "tg:dm:1001", true);
+
+    const tgDrafts = [];
+    const tgActions = [];
+    const tgFetch = vi.fn(async (url, init) => {
+      const s = String(url);
+      if (s.includes("getFile?file_id=PROG_ZIP_123456")) {
+        return Response.json({ ok: true, result: { file_path: "docs/prog.zip", file_size: zipBytes.byteLength } });
+      }
+      if (s.includes("docs/prog.zip")) {
+        return new Response(zipBytes, { headers: { "Content-Type": "application/zip" } });
+      }
+      if (s.endsWith("/sendMessageDraft")) {
+        tgDrafts.push(JSON.parse(String(init?.body ?? "{}")));
+        return Response.json({ ok: true, result: true });
+      }
+      if (s.endsWith("/sendChatAction")) {
+        tgActions.push(JSON.parse(String(init?.body ?? "{}")));
+        return Response.json({ ok: true, result: true });
+      }
+      return Response.json({ ok: true, result: { message_id: 999 } });
+    });
+
+    await handleLLMQueueMessage(
+      {
+        messages: [{
+          body: {
+            platform: "telegram",
+            requestKey: reqKeyTg,
+            prompt: "Phân tích file này",
+            userId: "1001",
+            isDM: true,
+            channelId: "1001",
+            messageId: "301",
+            files: [{ telegramFileId: "PROG_ZIP_123456", filename: "prog.zip", mimeType: "application/zip" }],
+          },
+          ack: vi.fn(),
+          attempts: 1,
+        }],
+      },
+      envTg,
+      ctx,
+      {
+        fetch: tgFetch,
+        provider: {
+          async complete() { return ""; },
+          async stream(_req, hooks) {
+            await hooks.onDelta("Kết quả phân tích prog.zip hoàn tất và hoạt động chuẩn xác.");
+            return { emittedChars: 60, streamed: true };
+          },
+        },
+        chunkDelayMs: 0,
+      },
+    );
+
+    expect(tgDrafts.length).toBeGreaterThanOrEqual(3);
+    expect(tgDrafts[0].text).toContain("Đang tải và đọc tệp prog.zip");
+    expect(tgDrafts[1].text).toContain("Đã đọc xong dữ liệu đính kèm");
+    expect(tgDrafts[2].text).toContain("Kết quả phân tích prog.zip");
+    expect(new Set(tgDrafts.map(d => d.draft_id)).size).toBe(1);
+    expect(tgActions.filter(a => a.action === "typing").length).toBeGreaterThanOrEqual(2);
+
+    // 2. Discord heavy ZIP channel job -> refreshes POST /channels/{id}/typing before & after extraction
+    const envDc = makeEnv();
+    const budgetDc = new RequestBudget(envDc.LLM_USAGE_DB);
+    await budgetDc.admit("dc-heavy-prog-1", "333", false);
+
+    let discordTypingHits = 0;
+    const dcFetch = vi.fn(async (url) => {
+      const s = String(url);
+      if (s.includes("cdn.discordapp.com")) {
+        return new Response(zipBytes, { headers: { "Content-Type": "application/zip" } });
+      }
+      if (s.endsWith("/channels/444/typing")) {
+        discordTypingHits += 1;
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({ id: "8888" });
+    });
+
+    await handleLLMQueueMessage(
+      {
+        messages: [{
+          body: {
+            platform: "discord",
+            requestKey: "dc-heavy-prog-1",
+            prompt: "Xem file zip này",
+            guildId: "333",
+            channelId: "444",
+            messageId: "7001",
+            userId: "501",
+            isDM: false,
+            files: [{ url: "https://cdn.discordapp.com/attachments/333/444/prog.zip", filename: "prog.zip", mimeType: "application/zip" }],
+          },
+          ack: vi.fn(),
+          attempts: 1,
+        }],
+      },
+      envDc,
+      ctx,
+      { fetch: dcFetch, provider: { complete: vi.fn(async () => "Đã xem xong prog.zip!") }, chunkDelayMs: 0 },
+    );
+    expect(discordTypingHits).toBe(2);
+  });
 });

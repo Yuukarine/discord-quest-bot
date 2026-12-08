@@ -290,6 +290,35 @@ export async function sendTelegramDraft(
   }
 }
 
+/** Best-effort Telegram chat action refresh (typing / upload_photo) during heavy file/image/draw phases. */
+export async function sendTelegramChatAction(
+  chatId: string,
+  action: "typing" | "upload_photo",
+  token: string | undefined,
+  fetcher: typeof fetch,
+  options: { threadId?: string } = {},
+): Promise<void> {
+  if (!token || !tgId(chatId)) return;
+  try {
+    const res = await fetcher(`${TELEGRAM_API_BASE}/bot${token}/sendChatAction`, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(4_000),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        action,
+        ...(options.threadId && /^\d{1,20}$/.test(options.threadId)
+          ? { message_thread_id: Number(options.threadId) }
+          : {}),
+      }),
+    });
+    await res.body?.cancel().catch(() => undefined);
+  } catch {
+    // Best-effort status indicator only.
+  }
+}
+
 /** Attaches the persistent Mini App "Quản lý" menu button next to the Telegram chat input bar. */
 export async function setTelegramMenuButton(
   chatId: string,
