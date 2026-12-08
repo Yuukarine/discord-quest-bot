@@ -26,6 +26,25 @@ export const extractMentionPrompt = (content: string, botUserId: string): string
   return content.replace(mention, "").trim();
 };
 
+const WAKE_WORD_LEADING_RE = /^(?:(?:ê|này|nè|nầy|hey|hi|hello|alo|chào|ơi)\s+)?yuuka(?:\s+(?:ơi|à|nhé|nha))?(?:$|[\s,:;!?.]+(?:\s*[-–—]\s*)?|\s+[-–—]\s*)([\s\S]*)$/iu;
+const WAKE_WORD_TRAILING_RE = /^([\s\S]+?)(?:[\s,!?.\-–—]+)yuuka(?:\s+(?:ơi|à|nhé|nha))?([?!.\s]*)$/iu;
+
+export const extractWakeWordPrompt = (content: string): string | null => {
+  if (typeof content !== "string") return null;
+  const text = content.trim();
+  if (!text || text.startsWith("/")) return null;
+  const lead = text.match(WAKE_WORD_LEADING_RE);
+  if (lead) return (lead[1] ?? "").trim();
+  const trail = text.match(WAKE_WORD_TRAILING_RE);
+  if (trail) {
+    const body = (trail[1] ?? "").replace(/[\s,:;.\-–—]+$/, "").trim();
+    if (!body) return "";
+    const trailingPunct = (trail[2] ?? "").trim();
+    return trailingPunct.includes("?") && !body.endsWith("?") ? `${body}?` : body;
+  }
+  return null;
+};
+
 export class DiscordMessageGateway {
   private readonly seen = new Set<string>();
   private sequence: number | null = null;
@@ -92,7 +111,18 @@ export class DiscordMessageGateway {
     if (packet.t !== "MESSAGE_CREATE" || !packet.d) return "ignore";
     const message = packet.d as DiscordMessage;
     if (this.seen.has(message.id) || shouldIgnoreDiscordMessage(message, this.botUserId)) return "ignore";
-    const prompt = message.guild_id ? extractMentionPrompt(message.content, this.botUserId) : typeof message.content === "string" ? message.content.trim() : null;
+    let prompt: string | null = null;
+    if (message.guild_id) {
+      const mention = extractMentionPrompt(message.content, this.botUserId);
+      if (mention !== null) {
+        prompt = mention;
+      } else {
+        const wake = extractWakeWordPrompt(message.content);
+        if (wake !== null) prompt = wake || message.content.trim();
+      }
+    } else if (typeof message.content === "string") {
+      prompt = message.content.trim();
+    }
     if (prompt === null) return "ignore";
     await this.dispatch(prompt, message);
     this.seen.add(message.id);

@@ -377,7 +377,7 @@ describe("Telegram full Discord-parity features", () => {
         message_id: 700,
         from: { id: 3001, is_bot: false, first_name: "An" },
         chat: { id: -100555, type: "supergroup", title: "Nhóm Dev" },
-        text: "/ask Dự án dùng Cloudflare D1 nhé",
+        text: "Yuuka Dự án dùng Cloudflare D1 nhé",
       },
     }), env, ctx);
 

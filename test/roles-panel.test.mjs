@@ -197,8 +197,9 @@ describe('command registration schema (offline only)',()=>{
   expect(commandDefinitions('guild').some(x=>x.name==='panel')).toBe(false);
   const commands=commandDefinitions('global');
   expect(commands.find(x=>x.name==='panel')).toMatchObject({contexts:[1],integration_types:[0]});
-  expect(commands.find(x=>x.name==='ask')).toMatchObject({contexts:[0,1,2],integration_types:[0,1]});
-  expect(commands.some(x=>['weather','wiki','loadout'].includes(x.name))).toBe(false);
+  expect(commands.find(x=>x.name==='draw')).toMatchObject({contexts:[0,1,2],integration_types:[0,1]});
+  expect(commands.find(x=>x.name==='summary')).toMatchObject({contexts:[0,1,2],integration_types:[0,1]});
+  expect(commands.some(x=>['ask','ping','profile','weather','wiki','loadout'].includes(x.name))).toBe(false);
  });
  it('rejects invalid IDs before registration and uses safe REST options with a mock fetch',async()=>{
   const {registerCommands}=await import('../scripts/register-commands.mjs');

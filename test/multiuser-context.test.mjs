@@ -255,7 +255,7 @@ describe("Phase-1 multi-user context synchronization", () => {
     });
     const handler = createHandler({ fetch: tgFetch });
 
-    // User A in Telegram Forum Topic 42
+    // User A in Telegram Forum Topic 42 (wake-word without tag/reply)
     await handler(tgPost({
       update_id: 1,
       message: {
@@ -263,7 +263,7 @@ describe("Phase-1 multi-user context synchronization", () => {
         message_thread_id: 42,
         from: { id: 3001, is_bot: false, first_name: "Lan" },
         chat: { id: -100555, type: "supergroup" },
-        text: "/ask Lỗi nginx 502",
+        text: "Yuuka Lỗi nginx 502",
       },
     }), env, ctx);
     const jobA = env.LLM_QUEUE.send.mock.calls[0][0];
@@ -288,7 +288,7 @@ describe("Phase-1 multi-user context synchronization", () => {
         message_thread_id: 42,
         from: { id: 3002, is_bot: false, first_name: "Nam" },
         chat: { id: -100555, type: "supergroup" },
-        text: "/ask Upstream đang chạy port 8080",
+        text: "Yuuka Upstream đang chạy port 8080",
       },
     }), env, ctx);
     const jobB = env.LLM_QUEUE.send.mock.calls[1][0];

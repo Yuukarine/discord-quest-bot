@@ -118,14 +118,14 @@ describe("parallel Telegram bot adapter", () => {
     });
     const handler = createHandler({ fetch: fetcher });
 
-    // Request 2000 with photo succeeds and enqueues telegram job with photo ref
+    // Request 2000 with photo succeeds via @mention and enqueues telegram job with photo ref
     await handler(tgPost({
       update_id: 10,
       message: {
         message_id: 20,
         from: { id: 3003, is_bot: false },
         chat: { id: -100555, type: "supergroup" },
-        caption: "/ask @YuukaTestBot xem ảnh này",
+        caption: "@YuukaTestBot xem ảnh này",
         photo: [{ file_id: "AgACAgUAAxkBAA11111111", file_size: 5000 }],
       },
     }), env, ctx);
@@ -138,14 +138,14 @@ describe("parallel Telegram bot adapter", () => {
       images: [{ telegramFileId: "AgACAgUAAxkBAA11111111", mimeType: "image/jpeg" }],
     });
 
-    // Request 2001 from regular user is rejected at 2.000 limit
+    // Request 2001 from regular user via "Yuuka ..." wake-word is rejected at 2.000 limit
     await handler(tgPost({
       update_id: 11,
       message: {
         message_id: 21,
         from: { id: 3003, is_bot: false },
         chat: { id: -100555, type: "supergroup" },
-        text: "/ask quá hạn",
+        text: "Yuuka quá hạn",
       },
     }), env, ctx);
     expect(env.LLM_QUEUE.send).toHaveBeenCalledOnce();
@@ -179,7 +179,7 @@ describe("parallel Telegram bot adapter", () => {
     expect(await docCall.body.get("document").text()).toContain("print(27)");
   });
 
-  it("handles /start and /help deterministically and registers bot profile/commands/webhook via HMAC /telegram/setup", async () => {
+  it("ignores retired clutter commands (/start, /help, /ask, /ping, /profile) and registers streamlined commands/webhook via HMAC /telegram/setup", async () => {
     const gwSecret = "TEST-gateway-hmac-tg-setup-98765432101234";
     const env = makeEnv({ GATEWAY_SHARED_SECRET: gwSecret });
     const calls = [];
@@ -193,20 +193,22 @@ describe("parallel Telegram bot adapter", () => {
     });
     const handler = createHandler({ fetch: fetcher });
 
-    // /start in Owner DM responds immediately without calling LLM_QUEUE
-    await handler(tgPost({
-      update_id: 20,
-      message: { message_id: 40, from: { id: 1001, is_bot: false }, chat: { id: 1001, type: "private" }, text: "/start" },
-    }), env, ctx);
+    // Retired clutter commands produce no self-intro reply and never enqueue LLM jobs
+    for (const [idx, cmd] of ["/start", "/help", "/ask test", "/ping", "/profile"].entries()) {
+      const res = await handler(tgPost({
+        update_id: 20 + idx,
+        message: { message_id: 40 + idx, from: { id: 1001, is_bot: false }, chat: { id: 1001, type: "private" }, text: cmd },
+      }), env, ctx);
+      expect(res.status).toBe(200);
+    }
     expect(env.LLM_QUEUE.send).not.toHaveBeenCalled();
-    expect(calls.at(-1).body.text).toContain("Yuuka AI");
-    expect(calls.at(-1).body.text).toContain("/panel");
+    expect(calls).toHaveLength(0);
 
     // Unsigned /telegram/setup is rejected (401)
     const unauth = await handler(new Request("https://worker.test/telegram/setup", { method: "POST", body: "{}" }), env, ctx);
     expect(unauth.status).toBe(401);
 
-    // Signed /telegram/setup configures description, commands, and webhook
+    // Signed /telegram/setup configures concise description, 14 streamlined commands, and webhook
     const { signGatewayRequest } = await import("../src/gateway-auth");
     const setupBody = JSON.stringify({ kind: "telegram_setup" });
     const ts = String(Math.floor(Date.now() / 1000));
@@ -220,7 +222,7 @@ describe("parallel Telegram bot adapter", () => {
     const setupJson = await setupRes.json();
     expect(setupJson.ok).toBe(true);
     expect(setupJson.bot.username).toBe("yuukarine_ai_bot");
-    expect(setupJson.commands_registered).toBe(19);
+    expect(setupJson.commands_registered).toBe(14);
     expect(calls.some(c => c.url.endsWith("/setWebhook") && c.body.secret_token === SECRET)).toBe(true);
   });
 });

@@ -16,14 +16,8 @@ export function commandDefinitions(scope) {
         {name:'Bật',value:'on'},{name:'Tắt và xóa',value:'off'},{name:'Trạng thái',value:'status'}
       ]}
     ] },
-    { name: 'profile', description: 'Xem cấp quyền bot của bạn' },
     { name: 'quota', description: 'Xem quota AI hôm nay của server' },
     { name: 'status', description: 'Trạng thái bot, dành cho người quản lí bot' },
-    { name: 'ping', description: 'Kiểm tra bot' },
-    { name: 'ask', description: 'Hỏi trợ lý AI (có thể kèm ảnh, file văn bản, code hoặc file ZIP)', options: [
-      { name: 'prompt', description: 'Câu hỏi', type: 3, required: true, max_length: 4000 },
-      { name: 'file', description: 'Ảnh, tệp văn bản/code, tài liệu Office hoặc file ZIP đính kèm (tuỳ chọn)', type: 11, required: false },
-    ] },
     { name: 'draw', description: 'Tạo và trả lời bằng hình ảnh AI (Workers AI Flux)', options: [
       { name: 'prompt', description: 'Mô tả hình ảnh muốn tạo (tiếng Việt hoặc tiếng Anh)', type: 3, required: true, min_length: 3, max_length: 500 },
     ] },
@@ -75,7 +69,7 @@ export function commandDefinitions(scope) {
     if (scope !== 'global') return command;
     const isDmAdmin = ['panel', 'admin-panel', 'ai-control'].includes(command.name);
     const isGuildOnly = ['automod', 'moderate', 'settings', 'kb'].includes(command.name);
-    const isUserInstallable = ['ask', 'draw', 'summary', 'ping', 'profile'].includes(command.name);
+    const isUserInstallable = ['draw', 'summary'].includes(command.name);
     return {
       ...command,
       contexts: isDmAdmin ? [1] : isGuildOnly ? [0] : isUserInstallable ? [0, 1, 2] : [0, 1],

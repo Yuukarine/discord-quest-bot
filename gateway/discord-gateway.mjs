@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import {
   extractMentionPrompt,
+  extractWakeWordPrompt,
   shouldIgnoreDiscordMessage,
   signGatewayRequest,
 } from "./gateway-core.mjs";
@@ -439,10 +440,13 @@ export const startGateway = (env = process.env, {
     };
     if (message.system || shouldIgnoreDiscordMessage(normalized, botUserId) || typeof message.content !== "string") return;
     const isDirectReplyToBot = Boolean(message.guildId && String(message.mentions?.repliedUser?.id ?? "") === botUserId);
-    const mentionCheck = message.guildId
-      ? (extractMentionPrompt(message.content, botUserId) ?? (isDirectReplyToBot ? message.content.trim() : null))
-      : message.content.trim();
-    if (mentionCheck === null) {
+    const mentionPrompt = message.guildId ? extractMentionPrompt(message.content, botUserId) : message.content.trim();
+    const wakeWordPrompt = message.guildId && mentionPrompt === null && !isDirectReplyToBot
+      ? extractWakeWordPrompt(message.content)
+      : null;
+    const isWakeWordTrigger = wakeWordPrompt !== null;
+    const triggered = !message.guildId || mentionPrompt !== null || isDirectReplyToBot || isWakeWordTrigger;
+    if (!triggered) {
       if (env.ENABLE_MESSAGE_CONTENT_INTENT === "1" && message.guildId && message.content.trim() && pending.size < MAX_PENDING_DELIVERIES && !seen.has(message.id)) {
         seen.add(message.id);
         if (seen.size > 1_000) seen.delete(seen.values().next().value);
@@ -463,9 +467,12 @@ export const startGateway = (env = process.env, {
       return;
     }
     if (seen.has(message.id)) return;
-    const rawPrompt = message.guildId
+    const resolvedGuildText = message.guildId
       ? resolveInPlaceMentions(message.content, botUserId, message.mentions?.users)
       : message.content.trim();
+    const rawPrompt = isWakeWordTrigger
+      ? (extractWakeWordPrompt(resolvedGuildText) ?? "")
+      : resolvedGuildText;
     const ownImages = extractDiscordImageRefs(message.attachments, message.embeds);
     const ownFiles = extractDiscordFileRefs(message.attachments);
     const ownAudio = extractDiscordAudioRef(message.attachments);
@@ -476,7 +483,8 @@ export const startGateway = (env = process.env, {
     const immediatePrompt = rawPrompt
       || (ownAudio ? "Nghe và trả lời tin nhắn thoại này giúp mình." : "")
       || (ownFiles.length ? "Đọc và phân tích nội dung tệp đính kèm này giúp mình." : "")
-      || (ownImages.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "");
+      || (ownImages.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "")
+      || (isWakeWordTrigger ? message.content.trim() : "");
     if ((!immediatePrompt && !canInspectReply) || immediatePrompt.length > 4000) return;
     if (pending.size >= MAX_PENDING_DELIVERIES) {
       log("request_dropped", { category: "gateway_overloaded" });
@@ -544,7 +552,8 @@ export const startGateway = (env = process.env, {
           || (audio ? "Nghe và trả lời tin nhắn thoại này giúp mình." : "")
           || (files.length ? "Đọc và phân tích nội dung tệp đính kèm này giúp mình." : "")
           || (images.length ? "Mô tả hoặc phân tích hình ảnh này giúp mình." : "")
-          || (replyContextText ? "Phân tích và trả lời nội dung tin nhắn được reply giúp mình." : "");
+          || (replyContextText ? "Phân tích và trả lời nội dung tin nhắn được reply giúp mình." : "")
+          || (isWakeWordTrigger ? message.content.trim() : "");
         if (!prompt || prompt.length > 4000) return;
         const payload = {
           messageId: message.id,

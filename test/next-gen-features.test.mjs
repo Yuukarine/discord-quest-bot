@@ -127,7 +127,7 @@ describe("Next-Gen 6-Feature Wave (Streaming Drafts, Menu Button/MiniApp 2.0, Wh
     const setupJson = await setupRes.json();
     expect(setupJson.ok).toBe(true);
     expect(setupJson.menu_buttons_configured).toBe(1);
-    expect(setupJson.commands_registered).toBe(19);
+    expect(setupJson.commands_registered).toBe(14);
     expect(calls.some(c => c.method === "setWebhook" && c.body.allowed_updates.includes("inline_query"))).toBe(true);
     expect(calls.some(c => c.method === "setChatMenuButton" && c.body.chat_id === 1001 && c.body.menu_button?.web_app?.url === "https://worker.test/telegram/app")).toBe(true);
 
@@ -351,12 +351,15 @@ describe("Next-Gen 6-Feature Wave (Streaming Drafts, Menu Button/MiniApp 2.0, Wh
   it("6. supports Discord User-Installed App command definitions/context=2 and Telegram inline_query quick cards", async () => {
     const defs = commandDefinitions("global");
     const byName = n => defs.find(c => c.name === n);
-    expect(byName("ask")).toMatchObject({ integration_types: [0, 1], contexts: [0, 1, 2] });
+    expect(byName("ask")).toBeUndefined();
+    expect(byName("ping")).toBeUndefined();
+    expect(byName("profile")).toBeUndefined();
+    expect(byName("draw")).toMatchObject({ integration_types: [0, 1], contexts: [0, 1, 2] });
     expect(byName("summary")).toMatchObject({ integration_types: [0, 1], contexts: [0, 1, 2] });
     expect(byName("kb")).toMatchObject({ integration_types: [0], contexts: [0] });
     expect(byName("panel")).toMatchObject({ integration_types: [0], contexts: [1] });
 
-    // Discord context=2 User-Installed App /ping for Owner succeeds, while user DM remains forbidden
+    // Discord context=2 User-Installed App interaction for Owner succeeds
     const env = makeEnv();
     const handler = createHandler({ verify: async () => true });
     const ctx2Owner = await handler(
@@ -370,7 +373,7 @@ describe("Next-Gen 6-Feature Wave (Streaming Drafts, Menu Button/MiniApp 2.0, Wh
     );
     expect((await ctx2Owner.json()).data.content).toBe("Pong!");
 
-    // Telegram inline_query answers with quick ask card
+    // Telegram inline_query answers with quick Yuuka wake-word card (no /ask or self-intro card)
     const inlineCalls = [];
     const inlineFetch = vi.fn(async (url, init) => {
       inlineCalls.push({ method: String(url).split("/").pop(), body: JSON.parse(String(init?.body ?? "{}")) });
@@ -391,6 +394,7 @@ describe("Next-Gen 6-Feature Wave (Streaming Drafts, Menu Button/MiniApp 2.0, Wh
     expect(iqRes.status).toBe(200);
     expect(inlineCalls[0].method).toBe("answerInlineQuery");
     expect(inlineCalls[0].body.is_personal).toBe(true);
-    expect(inlineCalls[0].body.results[0].input_message_content.message_text).toBe("/ask giải thích DNS");
+    expect(inlineCalls[0].body.results).toHaveLength(1);
+    expect(inlineCalls[0].body.results[0].input_message_content.message_text).toBe("Yuuka giải thích DNS");
   });
 });

@@ -349,7 +349,7 @@ export async function handleConversationInteraction(data: ConversationInteractio
   const s = await store.state(key, now);
   const record = await env.LLM_USAGE_DB.prepare(`SELECT epoch, kind FROM ai_conversation_buttons
     WHERE nonce = ? AND session_key = ? AND consumed_at IS NULL AND expires_at > ?`).bind(token, key, now).first<{ epoch: number; kind: string }>();
-  if (!record || !s || s.enabled !== 1 || s.epoch !== record.epoch) return { response: notice("Nút đã hết hạn, memory đã đổi hoặc không thuộc phiên của bạn. Dùng /ask để bắt đầu lại.") };
+  if (!record || !s || s.enabled !== 1 || s.epoch !== record.epoch) return { response: notice("Nút đã hết hạn, memory đã đổi hoặc không thuộc phiên của bạn. Gọi \"Yuuka ...\", tag hoặc reply để bắt đầu lại.") };
   if (action === "forget" && data.type === 3 && record.kind === "button") {
     await store.forget(key); return { response: notice("Đã xóa memory của bạn trong kênh này. Câu hỏi tiếp theo bắt đầu cuộc trò chuyện mới.") };
   }

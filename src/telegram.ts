@@ -516,6 +516,30 @@ function extractTelegramReplyContextText(message: NonNullable<TelegramUpdate["me
   return who ? `${who}: ${raw}` : raw;
 }
 
+const TG_WAKE_WORD_LEADING_RE = /^(?:(?:ê|này|nè|nầy|hey|hi|hello|alo|chào|ơi)\s+)?yuuka(?:\s+(?:ơi|à|nhé|nha))?(?:$|[\s,:;!?.]+(?:\s*[-–—]\s*)?|\s+[-–—]\s*)([\s\S]*)$/iu;
+const TG_WAKE_WORD_TRAILING_RE = /^([\s\S]+?)(?:[\s,!?.\-–—]+)yuuka(?:\s+(?:ơi|à|nhé|nha))?([?!.\s]*)$/iu;
+
+/**
+ * Matches Waku-bot style direct addressing ("Yuuka ...", "Yuuka ơi ...", "Hey Yuuka, ...", "... Yuuka?")
+ * without requiring a @mention or reply, while avoiding false triggers on usernames ("Yuukarine"),
+ * hyphenated tokens ("yuuka-bot"), mid-sentence third-person mentions, or slash commands.
+ */
+export function extractTelegramWakeWordPrompt(content: string): string | null {
+  if (typeof content !== "string") return null;
+  const text = content.trim();
+  if (!text || text.startsWith("/")) return null;
+  const lead = text.match(TG_WAKE_WORD_LEADING_RE);
+  if (lead) return (lead[1] ?? "").trim();
+  const trail = text.match(TG_WAKE_WORD_TRAILING_RE);
+  if (trail) {
+    const body = (trail[1] ?? "").replace(/[\s,:;.\-–—]+$/, "").trim();
+    if (!body) return "";
+    const trailingPunct = (trail[2] ?? "").trim();
+    return trailingPunct.includes("?") && !body.endsWith("?") ? `${body}?` : body;
+  }
+  return null;
+}
+
 function extractTelegramPrompt(message: NonNullable<TelegramUpdate["message"]>, botUsername?: string): string | null {
   const raw = (message.text ?? message.caption ?? "").trim();
   const isDM = message.chat?.type === "private";
@@ -536,22 +560,21 @@ function extractTelegramPrompt(message: NonNullable<TelegramUpdate["message"]>, 
     if (!raw) return mediaFallback;
     return raw;
   }
-  // Group chat: accept /ask <prompt>, @BotUsername <prompt>, or reply to bot message.
-  const askMatch = raw.match(/^\/ask(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/i);
-  if (askMatch) {
-    const body = (askMatch[1] ?? "").trim();
-    return body || mediaFallback;
-  }
+  // Group chat: trigger via @BotUsername mention, direct reply to bot, or "Yuuka ..." wake-word (no tag/reply needed).
   if (botUsername) {
     const escaped = botUsername.replace(/^@/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const mention = new RegExp(`@${escaped}\\b`, "i");
     if (mention.test(raw)) {
       const cleaned = raw.replace(mention, "").trim();
-      return cleaned || mediaFallback;
+      return cleaned || mediaFallback || "Yuuka ơi";
     }
   }
   if (message.reply_to_message?.from?.is_bot && (!botUsername || message.reply_to_message.from.username?.toLowerCase() === botUsername.replace(/^@/, "").toLowerCase())) {
     return raw || mediaFallback;
+  }
+  const wake = extractTelegramWakeWordPrompt(raw);
+  if (wake !== null) {
+    return wake || mediaFallback || raw;
   }
   return null;
 }
@@ -564,9 +587,6 @@ function telegramSpeakerName(from?: NonNullable<TelegramUpdate["message"]>["from
 }
 
 export const TELEGRAM_COMMANDS = [
-  { command: "start", description: "Bắt đầu & hướng dẫn dùng Yuuka AI" },
-  { command: "help", description: "Xem danh sách lệnh & cách dùng" },
-  { command: "ask", description: "Hỏi Yuuka AI trong nhóm (hỗ trợ ảnh, file thường & ZIP)" },
   { command: "draw", description: "Tạo và trả lời bằng hình ảnh AI (Workers AI Flux)" },
   { command: "summary", description: "Tóm tắt cuộc trò chuyện hiện tại trong trí nhớ" },
   { command: "kb", description: "Xem hoặc quản lý kho kiến thức/FAQ riêng của nhóm" },
@@ -575,14 +595,12 @@ export const TELEGRAM_COMMANDS = [
   { command: "memory", description: "Bật/tắt trí nhớ 24 giờ cho bạn (on/off/status)" },
   { command: "forget", description: "Xóa trí nhớ & bắt đầu cuộc trò chuyện mới" },
   { command: "quota", description: "Xem số lượt hỏi AI còn lại hôm nay của nhóm" },
-  { command: "profile", description: "Xem quyền hiện tại của bạn" },
   { command: "status", description: "Kiểm tra tình trạng bot (Chủ bot / Quản trị viên)" },
   { command: "panel", description: "Mở ứng dụng & bảng quản lý Telegram (Chủ bot)" },
   { command: "admin_panel", description: "Mở ứng dụng quản lý dành cho Quản trị viên" },
   { command: "ai_control", description: "Tạm dừng hoặc bật lại AI trên Telegram" },
   { command: "clean", description: "Dọn tin nhắn gần đây của bot trong nhóm" },
   { command: "moderate", description: "Quản lý thành viên nhóm (tắt tiếng, mời ra, chặn, xóa tin)" },
-  { command: "ping", description: "Kiểm tra bot có đang hoạt động" },
 ] as const;
 
 export async function handleTelegramSetup(
@@ -613,13 +631,13 @@ export async function handleTelegramSetup(
   };
   try {
     await tgJson("setMyDescription", {
-      description: "Yuuka AI · Trợ lý hỏi đáp thông minh, nghe tin nhắn thoại, đọc ảnh, tự gửi code thành tệp, kho kiến thức FAQ nhóm, streaming trực tiếp & Ứng dụng Quản lý ngay trong Telegram.",
+      description: "Gọi 'Yuuka ...', tag hoặc reply để trò chuyện.",
     });
     await tgJson("setMyShortDescription", {
-      short_description: "Trợ lý Yuuka AI · Hỏi đáp, voice, đọc ảnh, FAQ nhóm & Ứng dụng Quản lý trong Telegram.",
+      short_description: "Gọi 'Yuuka ...', tag hoặc reply để trò chuyện.",
     });
     const dmOnly = new Set(["panel", "admin_panel", "ai_control"]);
-    const groupOnly = new Set(["settings", "clean", "moderate", "ask", "kb"]);
+    const groupOnly = new Set(["settings", "clean", "moderate", "kb"]);
     const groupCommands = TELEGRAM_COMMANDS.filter(c => !dmOnly.has(c.command));
     const privateCommands = TELEGRAM_COMMANDS.filter(c => !groupOnly.has(c.command));
     await tgJson("setMyCommands", { commands: TELEGRAM_COMMANDS });
@@ -701,28 +719,25 @@ export async function handleTelegramWebhook(
   if (update.inline_query?.id && update.inline_query.from?.id) {
     const iq = update.inline_query;
     const rawQ = typeof iq.query === "string" ? iq.query.trim().slice(0, 500) : "";
-    const botTag = env.TELEGRAM_BOT_USERNAME ? `@${env.TELEGRAM_BOT_USERNAME.replace(/^@/, "")}` : "Yuuka AI";
-    const results: Array<Record<string, unknown>> = [];
-    if (rawQ) {
-      results.push({
+    const results: Array<Record<string, unknown>> = rawQ
+      ? [{
         type: "article",
         id: "ask_prompt",
         title: `Hỏi Yuuka: ${rawQ.slice(0, 60)}`,
-        description: "Gửi nhanh câu hỏi kèm thẻ gọi Yuuka AI vào khung chat hiện tại",
+        description: "Gửi nhanh câu hỏi gọi Yuuka vào khung chat hiện tại",
         input_message_content: {
-          message_text: `/ask ${rawQ}`,
+          message_text: `Yuuka ${rawQ}`,
         },
-      });
-    }
-    results.push({
-      type: "article",
-      id: "yuuka_help",
-      title: `🤖 Giới thiệu ${botTag}`,
-      description: "Hỏi đáp AI, nghe tin nhắn thoại, đọc ảnh, tự gửi code thành tệp & kho kiến thức FAQ",
-      input_message_content: {
-        message_text: `🤖 ${botTag} · Trợ lý Yuuka AI\n• Dùng /ask <câu hỏi> hoặc trả lời trực tiếp tin nhắn của bot trong nhóm\n• Gửi ảnh hoặc tin nhắn thoại để Yuuka đọc & trả lời\n• Dùng /summary để tóm tắt mạch chat và /kb để xem FAQ nhóm`,
-      },
-    });
+      }]
+      : [{
+        type: "article",
+        id: "call_yuuka",
+        title: "Gọi Yuuka",
+        description: "Gửi nhanh tin nhắn gọi Yuuka vào khung chat",
+        input_message_content: {
+          message_text: "Yuuka ơi",
+        },
+      }];
     await telegramCall(
       env.TELEGRAM_BOT_TOKEN,
       "answerInlineQuery",
@@ -924,45 +939,7 @@ export async function handleTelegramWebhook(
   };
   if (command) await captureDirectoryLabels();
 
-  if (command === "ping") {
-    await replyText(chatId, "Pong!", messageId, undefined, threadId);
-    return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
-  }
-
-  if (command === "start" || command === "help") {
-    const botTag = env.TELEGRAM_BOT_USERNAME ? `@${env.TELEGRAM_BOT_USERNAME.replace(/^@/, "")}` : "@bot";
-    const lines = [
-      "Xin chào, mình là Yuuka AI (trợ lý hỏi đáp · đọc ảnh/file thường/ZIP/Office · nghe tin nhắn thoại · vẽ ảnh AI · tự gửi code dài thành tệp · kho kiến thức FAQ nhóm · hiểu nhiều người cùng trò chuyện).",
-      "",
-      isDM
-        ? "• Trong tin nhắn riêng này, bạn nhắn trực tiếp câu hỏi, gửi/reply ảnh, file văn bản, file ZIP hoặc tin nhắn thoại."
-        : `• Trong nhóm: dùng /ask <câu hỏi>, gọi ${botTag}, hoặc reply vào tin nhắn (có ảnh, file thường, ZIP, thoại) để hỏi mình.`,
-      "• /draw <mô tả> — Tạo và trả lời kèm hình ảnh AI (Workers AI Flux).",
-      "• /summary — Tóm tắt nhanh cuộc trò chuyện hiện tại trong trí nhớ.",
-      "• /kb — Xem hoặc quản lý kho kiến thức/FAQ riêng của nhóm.",
-      "• /memory on | off | status — Bật hoặc tắt trí nhớ 24 giờ cho riêng bạn.",
-      "• /forget — Xóa trí nhớ và bắt đầu cuộc trò chuyện mới.",
-      "• /quota — Xem số lượt hỏi AI hôm nay của nhóm (làm mới lúc 00:00 giờ Việt Nam).",
-      "• /profile — Xem quyền hiện tại của bạn.",
-      "• /ping — Kiểm tra bot có đang hoạt động.",
-    ];
-    if (tier !== "user") {
-      lines.push("", "Công cụ quản lý (dành cho Chủ bot / Quản trị viên được phân công):");
-      if (isDM) {
-        lines.push("• /panel — Mở Ứng dụng & Bảng quản lý Telegram (Chủ bot)");
-        lines.push("• /admin_panel — Mở Ứng dụng quản lý cho Quản trị viên");
-        lines.push("• /ai_control — Tạm dừng hoặc bật lại AI riêng trên Telegram");
-        lines.push("• /dashboard — Xem báo cáo hoạt động 48 giờ trên Telegram");
-        lines.push("• /grant <ID> · /revoke <ID> · /setscope · /setquota · /broadcast");
-      } else {
-        lines.push("• /settings — Cài đặt AI, trí nhớ, hiểu nhiều người chat, đọc ảnh & tệp code");
-        lines.push("• /dashboard — Xem báo cáo 48 giờ của nhóm");
-        lines.push("• /clean [1..50] — Dọn tin nhắn gần đây của bot");
-        lines.push("• /moderate <mute|unmute|kick|ban|delete> — Quản lý thành viên nhóm");
-      }
-      lines.push("• /status — Kiểm tra tình trạng bot");
-    }
-    await replyText(chatId, lines.join("\n"), messageId, undefined, threadId);
+  if (command && ["start", "help", "ask", "ping", "profile"].includes(command)) {
     return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
   }
 
@@ -1027,7 +1004,7 @@ export async function handleTelegramWebhook(
     userId,
   }) ?? await hashGatewayMessageId(`conversation:${scope}:${userId}`);
 
-  if (command === "quota" || command === "profile" || command === "status") {
+  if (command === "quota" || command === "status") {
     if (command === "status" && tier === "user") {
       await replyText(chatId, "/status chỉ dành cho chủ bot và người quản lí bot.", messageId, undefined, threadId);
       return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
